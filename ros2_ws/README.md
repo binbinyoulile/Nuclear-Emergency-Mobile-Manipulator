@@ -157,9 +157,13 @@ ros2 launch mm_bringup sim_mission.launch.py seed:=0 lidar_summary:=true
   会把**正常运行**判成失败；放宽后真故障照样超时（桥真死了 15 s 必然没有 `/clock`），
   而任务成功率、物理判据带一个字都没动。调这个参数不影响任何验收结论。
 - **验证状态**：换 UR10 + OnRobot RG2 后两轨都重跑并冻结——轨道 A `seed 0-20` **21/21**
-  （`reports/baselines/ur10_rg2_0p8_bucket400.csv`，视觉 `0.88~3.47 mm`），轨道 B **21/21**
-  （`reports/baselines/ros_track_b_ur10_rg2.csv`，视觉 `0.82~6.01 mm`、投放 xy `1~10 mm`、
-  并行 4 路墙钟 `28.9 min`）。早期在 `e09370d` 上的 B 轨结果（21/21、墙钟 23.5 min、
+  （视觉 `0.88~3.47 mm`），轨道 B **21/21**（视觉 `0.82~6.01 mm`、投放 xy `1~10 mm`、
+  并行 4 路墙钟 `28.9 min`）。**2026-11-23 一号车按实车布置重建后（臂座前移抬高、整车
+  141.6 kg）再次重跑并重新冻结**：A `reports/baselines/ur10_rg2_relocated.csv`（视觉
+  `0.72~4.73 mm`、口内余量 `88~91 mm`）、B `reports/baselines/ros_track_b_ur10_rg2_relocated.csv`
+  （视觉 `0.80~3.68 mm`、投放 xy `1~13 mm`、并行 4 路约 `28 min`）。臂座在车体中心那一版的
+  `ur10_rg2_0p8_bucket400.csv` / `ros_track_b_ur10_rg2.csv` 作废，只留备查。
+  早期在 `e09370d` 上的 B 轨结果（21/21、墙钟 23.5 min、
   口内余量 19~61 mm）属 2F-85 时代，只作历史参考、不与新数据混比。
   首次运行暴露的 TF 父帧、`start_fixed` 坐标系、工具姿态丢失三处错误已修。
 

@@ -257,6 +257,12 @@
                   <camera name="d435i" pos="0 0.12 0.20"
                           quat="0.24469942 0.96735948 0.01622508 -0.06383244"
                           fovy="42.6"/>
+                  <!-- 相机不做可见实体（2026-11-24 试装后按用户意见回退）：光心距腕 0.233 m，
+                       真实 D435i 靠支架悬在夹爪旁，没有支架时只放机身会看着"飘在空中"；
+                       而这个安装量本身是待手眼标定的估算值，放精确网格反而显得比事实更确定。
+                       要装真模型：realsense2_description/meshes/d435.dae（Apache-2.0）转 STL，
+                       并同时补支架几何。 -->
+
                   
 <body name="robotiq_2f85_mount" pos="0 0.1 0" quat="0.707107 -0.707107 0 0"><body name="base_mount" pos="0 0 0.007" childclass="2f85">
       <geom class="2f85_visual" mesh="base_mount" material="black" />
