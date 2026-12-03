@@ -47,9 +47,23 @@ ros2_ws/src/mm_base/
 
 | 方向 | 话题 | 类型 | 说明 |
 |---|---|---|---|
-| 订阅 | `/cmd_vel` | `geometry_msgs/Twist` | 只用 `linear.x`（m/s）与 `angular.z`（rad/s） |
-| 发布 | `/odom` | `nav_msgs/Odometry` | `header.frame_id=odom`，`child_frame_id=base_link` |
-| 发布 | `/joint_states` | `sensor_msgs/JointState` | `wheel_fl_joint`、`wheel_fr_joint`、`wheel_rr_joint`、`wheel_rl_joint`，位置 rad、速度 rad/s |
+| 订阅 | `/{car}/wheel_command` | `mm_msgs/WheelCommand` | **主入口**：`left`/`right` 是左右轮**角速度 rad/s**（前进为正），与任务层 `ChassisInterface.set_wheels()` 同量纲；节点内部 × `WHEEL_RADIUS` 换成 m/s |
+| 订阅（可选） | `/cmd_vel` | `geometry_msgs/Twist` | 遥控调试入口，只在 `enable_twist:=true` 时订阅；两个入口同时开会互相顶，默认关 |
+| 发布 | `/{car}/odom` | `nav_msgs/Odometry` | `header.frame_id=**map**`、`child_frame_id=base_link` |
+| 发布 | `/{car}/joint_states` | `sensor_msgs/JointState` | 名字与顺序同仿真：`wheel_fl_joint`、`wheel_fr_joint`、`wheel_rl_joint`、`wheel_rr_joint`，位置 rad、速度 rad/s |
+
+**`WheelCommand.steer` 字段不参与控制**：那是仿真里用转向节做差速等效的历史遗留，
+真车是四轮差速、没有转向节。节点不会静默丢弃它——收到非零转角会打一次 WARN 说明。
+
+三个容易踩的坑，都已在 2026-12-03 修掉：
+
+1. **话题名前缀**：任务层听 `/{car}/odom`、`/{car}/joint_states`。不带前缀发布时双向都断，
+   而两边各自跑起来都正常——这正是 `scripts/check_ros_contract.py` 存在的理由。
+2. **`frame_id` 必须是 `map` 而不是 `odom`**：任务层把它当世界系用，仿真侧也是 `map`。
+   发 `odom` 会让两轨位姿语义不一致（首跑时车看起来"莫名往一个方向偏"）。
+3. **后轮顺序**：驱动器编号是厂家顺序 `1..4 = 左前/右前/右后/左后`，而仿真侧
+   `/joint_states` 是 `[fl, fr, rl, rr]`。发布时必须按 `JOINT_PUBLISH_ORDER = (1,2,4,3)`
+   重排，否则任何按 `velocity[:4]` 取值的下游都会静默把后轮接到对方身上。
 
 节点不发布 `odom → base_link` 的 TF。需要 TF 的导航层自行加，或者下一步在节点里补一个
 `TransformBroadcaster`；现在刻意不写，避免和 `mm_sim` 的 TF 语义混在一起。
@@ -58,15 +72,18 @@ ros2_ws/src/mm_base/
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
+| `car` | `car1` | 话题前缀（`/{car}/wheel_command` 等） |
 | `can_interface` | `can0` | SocketCAN 接口名 |
-| `wheel_track` | `0.61` | 指令分解轮距 m（厂家 `wheel_track`） |
+| `wheel_track` | `0.61` | 指令分解轮距 m（厂家 `wheel_track`）；只在 `enable_twist` 的 `/cmd_vel` 路径用 |
 | `odom_wheel_track` | `1.35` | 里程计轮距 m（厂家 `wheel_track_4wd`，滑移补偿） |
 | `max_speed` | `1.0` | 单轮线速度限幅 m/s |
 | `max_yaw_rate` | `1.0` | 横摆限幅 rad/s；厂家导航最大角速度也是 1.0 |
 | `publish_rate` | `125.0` | 主循环/发帧频率 Hz |
 | `backend` | `socketcan` | `socketcan` 或 `loopback` |
 | `invert_side` | `false` | 左右两侧指令同时取反；默认按厂家源码符号 |
-| `cmd_timeout` | `0.5` | `/cmd_vel` 看门狗，超时清零 |
+| `enable_twist` | `false` | 是否额外订阅 `/cmd_vel`（调试用） |
+| `cmd_timeout` | `0.5` | 指令看门狗，超时清零 |
+| `feedback_timeout` | `0.25` | **反馈**看门狗：任一路 0xCA 断流超过它即锁存故障并停车 |
 | `startup_timeout` | `5.0` | 每步等待四个驱动器应答的总超时 s |
 
 参数在构造函数里校验：`publish_rate`、轮距、限速、超时必须为正，`max_yaw_rate` 不能为负；
@@ -414,7 +431,7 @@ ALL 112 ASSERTIONS PASSED
 
 ## 九、已知限制与下一步
 
-1. **没有加减速规划**：`/cmd_vel` 阶跃直接变轮速阶跃。真机首跑必须小步给；下一步加
+1. **没有加减速规划**：指令阶跃直接变轮速阶跃。真机首跑必须小步给；下一步加
    `max_accel/max_yaw_accel`（厂家导航 1.0 m/s²、0.6 rad/s²）。
 2. **没有 TF**：只发 `/odom`，不发 `odom→base_link`。导航层需要时再加。
 3. **没有单轮方向修正**：`invert_side` 只翻整车两侧；单轮反了要改接线/驱动器参数。
@@ -426,6 +443,7 @@ ALL 112 ASSERTIONS PASSED
    重标前所有“原地转角度准确”的结论都不成立。
 8. **四轮缺一则里程计停更**：`DifferentialOdometry` 要求四个轮子都有新计数才积分，
    一路反馈断了就只保持旧位姿；这是“宁可停更，不拿三轮猜”的选择，不是自动容错。
-9. **没有反馈看门狗**：`/cmd_vel` 超时会清零，但如果 0x601..0x604 全部收不到而
-   `/cmd_vel` 仍在发，节点会继续按最后目标发速度。下一步加 `feedback_timeout`，
-   反馈断了也清零；现在真机上必须同时监控 `/odom` 是否在更新。
+9. **反馈断流已加看门狗**（2026-12-03）：任一路 0xCA 超过 `feedback_timeout`（0.25 s）
+   没更新即锁存故障、目标速度清零、`/odom` 停止更新，并打一条 ERROR 写明是哪一路。
+   旧版没有这道保护：反馈断了里程计静默冻结，车继续跑，任务层拿一个冻住的位姿做
+   路径跟随——这是"读不到状态就沿用旧值继续发指令"的完整形态。

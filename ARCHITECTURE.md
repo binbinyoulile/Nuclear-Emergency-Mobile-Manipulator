@@ -44,11 +44,19 @@ mobile_manipulator/
 ├─ dual_car_scene.xml       # 旧配置场景（UR10e + 2F-85，保留备查）
 ├─ arm_ik_scene.xml         # 固定基座 IK 场景
 ├─ models/                  # 自建整车装配 + UR10 + RG2 模型 + 监测棒网格（Menagerie 的 assets 由脚本下载）
-├─ scripts/                 # fetch_models.py / run_matrix.py / compare_metrics.py / check_ports.py 等
+├─ scripts/                 # fetch_models / run_matrix / compare_metrics / check_ports / check_docs /
+│                           #   check_ros_contract / check_arm_kinematics / check_rg2_model / check_lidar_geometry
 ├─ ros2_ws/src/             # ROS 2 七包：mm_msgs / mm_sim / mm_mission / mm_perception / mm_arm / mm_base / mm_bringup（Humble 构建通过）
+├─ ros2_ws/src/mm_bringup/launch/  # sim_only.launch.py / sim_mission.launch.py（仿真）、real_mission.launch.py（真机，未上真机）
 ├─ docs/screenshots/        # README 配图
 └─ reports/                 # regression.csv + baselines/（入库）、logs/（本地忽略）
 ```
+
+**契约靠脚本守，不靠人记**：话题名、消息类型、量纲分散在 7 个包里，任何一处改名都
+会让真机链路静默断掉。`scripts/check_ros_contract.py` 把全部
+`create_publisher/subscription/service/client` 抽出来做静态核对——
+它正是 2026-12-03 发现"夹爪与底盘两条真机链路一次都不会通"的手段。改任何话题或类型
+之后必须跑一次；文档层面的脚本与 launch 清单由 `scripts/check_docs.py` 断言。
 
 **分层方向是单向的**：`mission_core` → `robot_interface`（只认端口）；两个后端
 （`dual_car_pick_place` / `ros2_ws/.../mm_mission`）→ `mission_core`。
@@ -165,7 +173,8 @@ DualCarMission.metrics（逐阶段 dict）
 
 | 时间 | 内容 |
 |---|---|
-| 2026-12-03 | 新增 `mm_arm`（真机机械臂驱动，第七个 ROS 包）：照 `mm_base` 的分层写——`protocol` 纯 Python（URScript 生成 + 30003 状态解析 + 参数/增量限幅）、`backend`（真 socket 与回环）、`base_node`、`selftest`。**协议与偏移来自师兄留下的真机代码** `legacy_qinpengcheng`（C# 上位机 2026-06 在 UR10+RG2 上跑通）：状态包偏移 4/12/252/300/444/684 逐项核对，夹爪 `RG2(宽度, 力度, 0, True, False, False)` 来自 `RG2Test.script`。相对原版的改进：①运动从 `movej` 点动改成 `servoj` 流（匹配任务层 20 ms 的 `tick()`）；②加单帧关节增量限幅（0.01 rad/帧，一帧甩太多说明时间基准错了）；③目标超时 0.3 s 停发，交给 UR 自己的 watchdog；④参数越界抛异常而不是截断。验证：`python -m mm_arm.selftest` **20/20 PASS**（Windows，无需控制柜）；**ROS 侧 `colcon build` 与节点启动尚未验证**——虚拟机当时不可达，下次开机后补。`check_docs` 的包数断言同步从六包改七包 |
+| 2026-12-03（第二轮） | **真机链路打通 + 深度审计修复**。起因是一次跨包审计发现"夹爪与底盘两条链路一次都不会通"——任务层发 `mm_msgs/GripperCommand`、`mm_arm` 却在另一个话题上收 `Float64MultiArray`（米 vs 毫米），底盘同理（`WheelCommand` vs `Twist`）；两边各自都能跑，任何单文件检查都发现不了。①**新增 `scripts/check_ros_contract.py`**：AST 抽 7 个包的全部 `create_publisher/subscription/service/client`，核对名字+类型+收发配对（98 处端点，全部一致）；契约表写在脚本里当规范，改话题必须同步改表。②`mm_arm` 按契约重写：订阅 `/car1/gripper/command`（半开度 m × 2000 → RG2 全宽 mm，上限从 100 改 110）、发布 `/car1/gripper/state`、新增 `/car1/arm/reset` 与 `/car1/arm/solve_ik`。③`mm_arm.kinematics`：**纯 numpy 正逆解**（不依赖 MuJoCo），`scripts/check_arm_kinematics.py` 与模型逐点对拍——正解 200 组位置偏差 0.0000 mm / 姿态 0.0000°、往返 50 组残差 0.000 mm。踩到的坑：`pinch` 站点 `quat="0 0 0 1"` 是 MuJoCo 的 (w,x,y,z) 即 Rz(180°) 而非单位阵，漏掉它位置对得上、姿态整整差 180°。④真机安全：绝对关节限位（`within_limits`，`servoj`/`joint_command` 两处校验）、`stop` **锁存**（旧版 20 ms 后被下一帧顶掉）、脚本 socket 50 ms 发送超时（旧版沿用 `create_connection` 的 3 s，会卡死同执行器的急停服务）、`servoj` 的 `t` 改用实测周期、夹爪动作期间保留目标不停发、`movej` 越界改抛异常（原来静默钳位）。⑤`mm_base` 按契约重写：订阅 `/{car}/wheel_command`（rad/s × 0.1525 → m/s）、话题加 `car` 前缀、`frame_id` 从 `odom` 改 `map`、关节名顺序对齐仿真 `[fl,fr,rl,rr]`、新增 `feedback_timeout` 反馈断流锁存。⑥`mm_mission`：`RosClock` 加 `clock_source:=sim|wall`（真机没有 `/clock`）、`joint_positions()` 无状态改抛异常（原来返回全零、会在捏造姿态上选抓取自旋角）、`wheel_speeds()` 改按名字查表、失败收尾调 `/car1/arm/stop`。⑦`mission_core`：`ReverseStraightFollower` 补超时（唯一没有截止条件的阻塞循环，后向净空 <0.6 m 时永久挂起且无异常）、"原地磨"告警改用**实测**速度（旧版用指令速度，结构上永远不触发）、搜索段超时按 `leg_timeout(19.5, speed)` 给（原 55 s 低估 28 s）、杆端半长常量合并成一份。⑧新增 `mm_bringup/launch/real_mission.launch.py` 与 `docs/real_machine_gap.md`（把还缺的四层写成可执行清单）。验证：轨道 A **21/21 且与冻结基线 `--tol 1e-9` 逐位一致**；`mm_arm.selftest` 20→**26** PASS；`check_ports` 4→6 项、`check_docs` 3→5 条；VM 上 7 包 `colcon build` 7.4 s 通过、节点空跑话题/服务齐全、夹爪与急停锁存在 loopback 上端到端验过。**未验证**：`real_mission.launch.py` 从未上真机；RG2 实测宽度回传、`map→arm_base_link` TF、`/sim/object_pose` 依赖三项仍是缺口（见 `docs/real_machine_gap.md`） |
+| 2026-12-03 | 新增 `mm_arm`（真机机械臂驱动，第七个 ROS 包）：照 `mm_base` 的分层写——`protocol` 纯 Python（URScript 生成 + 30003 状态解析 + 参数/增量限幅）、`backend`（真 socket 与回环）、`base_node`、`selftest`。**协议与偏移来自师兄留下的真机代码** `legacy_qinpengcheng`（C# 上位机 2026-06 在 UR10+RG2 上跑通）：状态包偏移 4/12/252/300/444/684 逐项核对，夹爪 `RG2(宽度, 力度, 0, True, False, False)` 来自 `RG2Test.script`。相对原版的改进：①运动从 `movej` 点动改成 `servoj` 流（匹配任务层 20 ms 的 `tick()`）；②加单帧关节增量限幅（0.01 rad/帧，一帧甩太多说明时间基准错了）；③目标超时 0.3 s 停发，交给 UR 自己的 watchdog；④参数越界抛异常而不是截断。验证：`python -m mm_arm.selftest` **20/20 PASS**（Windows，无需控制柜）；ROS 侧 `colcon build` 与节点启动次日补验（见上一条）。`check_docs` 的包数断言同步从六包改七包 |
 | 2026-11-30 | 代码与文档收尾：①删掉 `selfcheck_camera.py` 里失去调用的 `depth_colormap()` 与遗留的 `selfcheck_camera_zoom.png`，删掉 `bench_real.py` 未使用的 `import math`；②全仓库 AST 扫描（模块级 def/class/大写常量 + import 使用计数）确认零引用只剩 `MAX_TORQUE_RAW` 与 `check_ports.py` 里那处有意为之的 `import mujoco`，两者都按"删除边界"保留；③修三处过时文档——README 仍写"平板/导轨材质待确认"（11-23 已确认 6061 铝）、README 与 `ros2_ws/README.md` 的"当前基线"仍指向臂座在车体中心那一版（实际应为 `*_relocated.csv`）。验证：`check_docs` 3/3、`check_ports` 4/4、`selfcheck_camera` 视觉 1.76 mm |
 | 2026-11-24 | 深度相机可见实体**试作后回退**：一度给 `d435i` 加过 box + 双镜头外壳（`class="visual"`、`mass="0"`、不碰 camera 位姿），seed 7 与旧基线逐位一致；但相机光心距腕 0.233 m、中间没有支架，viewer 里看着"飘在空中"，而安装量本身是待手眼标定的估算值（放精确网格反而显得比事实更确定），按用户意见**回退删除**（原话「无伤大雅，看不见没关系，可以去掉」）。官方网格出处记在 XML 注释里：`realsense2_description/meshes/d435.dae`（Apache-2.0），将来要装真模型必须同时补支架几何。**保留** `scripts/selfcheck_camera.py`：观测位几何（相机在腕末、离地 1.079 m、下俯 28.4°、到目标 2.169 m、偏轴 6.7°/半视场 21.3°、该距离视场 2.26×1.69 m、杆约占 45 像素）；反证 A 篡改真值 +150 mm 而检测结果变化 **0.000 mm**（证明不读真值）、反证 B 物体真移 80 mm 检测跟随 **79.96 mm**（证明定位来自渲染像素）；偏航扫描 −20°~+20° 全部可分割，其中 −20° 误差退化到 85 mm |
 | 2026-11-21 | 轨道 B 回归脚本化：`scripts/run_ros_matrix.py` 取代手敲 shell（每种子独占 `ROS_DOMAIN_ID`、N 路并行、超时先 SIGINT 再 SIGKILL，避免孤儿桥继续发 `/clock`，指标写成与轨道 A 同构的 CSV 直接喂 `compare_metrics.py`）。21 种子并行 4 路实测 **21/21**、墙钟 30.6 min；解析逻辑用冻结的 21 份日志对基线复核，21/21 逐项一致 |

@@ -142,12 +142,15 @@ class UrSocketBackend(UrBackend):
         state_port: int = PORT_REALTIME,
         dashboard_port: int = PORT_DASHBOARD,
         connect_timeout: float = 3.0,
+        send_timeout: float = 0.05,
     ) -> None:
         self.host = host
         self.script_port = script_port
         self.state_port = state_port
         self.dashboard_port = dashboard_port
         self.connect_timeout = connect_timeout
+        #: 脚本发送超时，s。默认 50 ms（两个半控制周期）；超时即抛 ``UrError``。
+        self.send_timeout = send_timeout
         self._script_sock: socket.socket | None = None
         self._state_sock: socket.socket | None = None
         self._state_buf = bytearray()
@@ -162,6 +165,12 @@ class UrSocketBackend(UrBackend):
                 (self.host, self.state_port), timeout=self.connect_timeout
             )
             self._state_sock.setblocking(False)
+            # 脚本 socket 必须改成短超时：``create_connection`` 留下的 3 s 会一直生效，
+            # 而 UR 在跑阻塞脚本（比如 RG2 的 ``RG2(..., wait=True)``）时不读 socket，
+            # 内核发送缓冲一满，20 ms 的控制回调里 ``sendall`` 就会阻塞最长 3 s——
+            # 同一执行器里的 ``/car1/arm/stop`` 跟着一起卡死。宁可这一帧发不出去
+            # （抛 UrError，上层清目标），也绝不阻塞超过一个控制周期。
+            self._script_sock.settimeout(self.send_timeout)
         except OSError as exc:
             self.close()
             raise BackendUnavailable(

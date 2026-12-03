@@ -47,9 +47,12 @@ dist/
 secrets/
 credentials*
 
-# ���� worktree��worktree_create / git worktree add��
+# DSH worktree（worktree_create / git worktree add）
 .dsh-worktrees/
 reports/diag/
 reports/rg2_seeds0_20.csv
 # 真机自检的每次输出都是当次现场记录，不入库（合格线在脚本里）
 reports/bench_real_*.csv
+# 一次回归的原始输出复制成基线后保留作过程留存；审计档案按会话留存，均不入库
+reports/final_*.csv
+reports/audit_*.md

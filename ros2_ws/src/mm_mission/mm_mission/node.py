@@ -88,6 +88,8 @@ class MissionNode(Node):
         self.declare_parameter("estimate_timeout", 5.0)
         self.declare_parameter("seed", -1)
         self.declare_parameter("mode", "mission")
+        #: sim = 等 /clock（仿真桥提供）；wall = 按墙钟定节拍（真机没有仿真桥）。
+        self.declare_parameter("clock_source", "sim")
 
         self._cond = threading.Condition()
         self._clock_seq = 0
@@ -111,11 +113,19 @@ class MissionNode(Node):
         # 任务指标（mission_core 的 metrics 字典，逐阶段原地填充）
         self._core_metrics: dict = {}
 
+        self._clock_source = str(self.get_parameter("clock_source").value).strip().lower()
+        if self._clock_source not in ("sim", "wall"):
+            raise ValueError(
+                f"clock_source 只能是 sim / wall，收到 {self._clock_source!r}"
+            )
+        # wall 模式：这一帧的墙钟截止时刻。第一次 step 时初始化。
+        self._wall_deadline = 0.0
+
         self.io = RobotIO(
-            clock=RosClock(self),
+            clock=RosClock(self, self._clock_source),
             chassis=(RosChassis(self, 0), RosChassis(self, 1)),
-            arm=RosArm(self, RosClock(self)),
-            gripper=RosGripper(self, RosClock(self)),
+            arm=RosArm(self, RosClock(self, self._clock_source)),
+            gripper=RosGripper(self, RosClock(self, self._clock_source)),
             perception=RosPerception(self),
         )
         self._build_interfaces()
@@ -189,6 +199,10 @@ class MissionNode(Node):
 
         self._ik_client = self.create_client(SolveIK, "/car1/arm/solve_ik")
         self._capture_client = self.create_client(Trigger, "/car1/camera/capture")
+        # 真机机械臂的**锁存急停**。仿真桥不提供这个服务（仿真里没人会撞）；
+        # 只在失败收尾时调一次，且先查 ``service_is_ready()``——对端不存在就不发，
+        # 免得为了一个可选的安全动作在仿真里干等超时。
+        self._arm_stop_client = self.create_client(Trigger, "/car1/arm/stop")
 
     # ------------------------------------------------------------------
     # 回调（执行器线程）
@@ -274,7 +288,33 @@ class MissionNode(Node):
         return float(self._sim_time)
 
     def wait_next_frame(self, timeout: float | None = None) -> float:
-        """阻塞到仿真推进一帧（``/clock`` 递增一次）。"""
+        """阻塞到下一帧。
+
+        两种时钟源：
+        - ``sim``：等 ``/clock`` 递增；超时抛 ``TimeoutError``。
+        - ``wall``：睡到 ``上一帧 + frame_dt``，然后自己把 ``_sim_time`` 推进一个 ``dt``。
+          真机上没有仿真桥，也就没有 ``/clock``——这是唯一的节拍来源。
+        """
+        if self._clock_source == "wall":
+            period = self.frame_dt
+            now = time.monotonic()
+            if self._wall_deadline <= 0.0:
+                self._wall_deadline = now
+            self._wall_deadline += period
+            delay = self._wall_deadline - now
+            if delay > 0.0:
+                time.sleep(min(delay, period))
+            elif delay < -1.0:
+                # 落后超过 1 s：丢掉欠账重新对齐，不要试图追上（会变成连续空转）。
+                self._wall_deadline = time.monotonic() + period
+            with self._cond:
+                self._sim_time += period
+                self._clock_seq += 1
+            self._frames += 1
+            if self._frames % 50 == 0:
+                self._publish_status(False, False)
+            return float(self._sim_time)
+
         limit = float(
             timeout if timeout is not None else self.get_parameter("frame_timeout").value
         )
@@ -295,7 +335,7 @@ class MissionNode(Node):
         )
         with self._cond:
             ready = self._cond.wait_for(
-                lambda: self._clock_seq > 0
+                lambda: (self._clock_source == "wall" or self._clock_seq > 0)
                 and all(item is not None for item in self._odom)
                 and self._arm_joint is not None
                 and self._gripper is not None
@@ -465,6 +505,29 @@ class MissionNode(Node):
             self.wait_next_frame()
             self.flush_wheel_commands()
 
+    def request_arm_stop(self) -> bool:
+        """请求机械臂锁存急停；对端不存在时**不等待**，返回 False。
+
+        为什么只在失败收尾里调：正常流程结束时任务层已经发过 ``hold()``，臂本来就停着；
+        真正需要急停的是"任务抛异常/超时"这种收尾——这时不锁存，真机上的臂会保持
+        最后一次目标继续等下一帧，而下一帧永远不会来（节点正在退出）。
+
+        返回：
+            True 表示服务被调用且成功；False 表示对端不存在或失败（不阻塞）。
+        重要性等级：A。
+        """
+        if not self._arm_stop_client.service_is_ready():
+            return False
+        try:
+            future = self._arm_stop_client.call_async(Trigger.Request())
+        except Exception:  # noqa: BLE001 - 收尾路径不能因为急停失败而掩盖原始错误
+            return False
+        # 最多等 0.3 s：这是收尾，不能为一个可选动作把退出拖长
+        deadline = time.monotonic() + 0.3
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return bool(future.done() and future.result() is not None and future.result().success)
+
     def tf_position(self, frame: str) -> np.ndarray:
         """查询某个 TF 坐标系在 map 下的位置。"""
         try:
@@ -527,6 +590,9 @@ class MissionNode(Node):
             self._core_metrics["error"] = message
             self.get_logger().error(message)
             self.set_stage("failed")
+            # 失败收尾：请真机机械臂锁存急停。仿真里没有这个服务，直接跳过。
+            if self.request_arm_stop():
+                self.get_logger().warn("已请求机械臂锁存急停（/car1/arm/stop）")
         finally:
             metrics = dict(self._core_metrics)
             metrics.update(

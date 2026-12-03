@@ -953,11 +953,20 @@ class SimArm(ArmInterface):
         duration: float,
         target_quat: np.ndarray | None = None,
     ) -> None:
-        self._arm.start_fixed(
+        error = self._arm.start_fixed(
             target_pos_fixed,
             duration,
             base.TARGET_QUAT if target_quat is None else target_quat,
         )
+        # 与 ROS 侧 `RosArm.start_world` **同一个门槛**（20 mm）：两轨对"不可达"必须
+        # 给同一个结局。原来这里对任何残差都继续插值，ROS 侧 >20 mm 直接抛——
+        # 同一个目标在 A 轨会走到错位姿再以"没抓住"失败、在 B 轨在调用点就报 IK 残差，
+        # 排查时看两边日志会以为是两个问题。实测 21 个种子的最大残差 9.12 mm，
+        # 这个门槛在现有种子上不会触发（改完须重跑 21 种子确认逐位一致）。
+        if error > 0.02:
+            raise RuntimeError(
+                f"IK 残差过大：{error * 1000:.1f} mm，目标不可达"
+            )
 
     def start_world(
         self,
@@ -974,7 +983,7 @@ class SimArm(ArmInterface):
             if target_quat is None
             else np.asarray(target_quat, dtype=float)
         )
-        self._arm.start_fixed(target_fixed, duration, quat)
+        self.start_fixed(target_fixed, duration, quat)
 
     def tick(self) -> None:
         self._arm.update(self._clock.dt)

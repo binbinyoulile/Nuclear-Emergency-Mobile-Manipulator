@@ -111,7 +111,7 @@ sudo ip link set can0 down
 
 1. 确认控制柜 IP（示教器：设置 → 网络），与跑虚拟机的电脑同网段，能 `ping` 通。
 
-2. 先跑不接臂的自检（协议层，20 条断言）：
+2. 先跑不接臂的自检（协议层 + 运动学，26 条断言）：
 
 ```bash
 ros2 run mm_arm selftest
@@ -126,6 +126,9 @@ ros2 run mm_arm arm_node --ros-args -p backend:=socket -p ur_host:=<控制器IP>
 启动日志会打印 `robotmode` 与 `safetymode`。看到 `robotmode = RUNNING`、
 `safetymode = NORMAL` 才能往下走；`POWER_OFF` 说明控制柜还没上电（示教器上 power on + brake release）。
 
+同一行还会打印 `关节限位=6 组`——那是**绝对**关节限位，越界目标会被直接丢弃，
+而不是"一帧一帧挪过去"。
+
 4. 给一个小目标，确认方向和速度：
 
 ```bash
@@ -136,15 +139,34 @@ ros2 topic pub --once /car1/arm/joint_command std_msgs/Float64MultiArray \
 第一个关节应该肉眼可见地慢慢转约 1°。**转反了**说明关节方向约定和 UR 相反，
 停下来改 `mm_arm/protocol.py` 的符号约定，不要靠在调用侧加负号硬凑。
 
+顺带验一次**急停锁存**（这一条比什么都重要）：发完目标后立刻
+
+```bash
+ros2 service call /car1/arm/stop std_srvs/srv/Trigger
+```
+
+臂应该减速停下，并且**再发目标也不动**（日志出现「已锁存急停…后续关节目标全部丢弃」）。
+确认无误后解除：
+
+```bash
+ros2 service call /car1/arm/reset std_srvs/srv/Trigger
+```
+
+物理急停仍是最可靠的——软急停只是"任务层卡住时别让臂继续等目标"的兜底。
+
 5. 夹爪（前提：示教器装了 OnRobot RG2 URCap）：
 
 ```bash
-ros2 topic pub --once /car1/arm/gripper_command std_msgs/Float64MultiArray \
-  "{data: [40.0, 20.0]}"
+ros2 topic pub --once /car1/gripper/command mm_msgs/msg/GripperCommand \
+  "{position: 0.02, max_effort: 20.0}"
 ```
 
-应该张到 40 mm、20 N 力。发之前先确认示教器里 `RG2()` 这个函数存在——
-URCap 没装的话 `RG2(...)` 会报 unknown function。
+`position` 是**半开度、单位米**：0.02 m 半开度 → RG2 全宽 40 mm。应该张到 40 mm、20 N 力。
+发之前先确认示教器里 `RG2()` 这个函数存在——URCap 没装的话 `RG2(...)` 会报 unknown function。
+
+回读用 `ros2 topic echo /car1/gripper/state`。**注意这只是指令回显**，不是实测
+（RG2 的实测宽度要经 URCap 的 socket 回传，本节点还没接，见 `docs/real_machine_gap.md`）——
+所以"夹住没有"必须靠目视 + 后续的抬臂动作确认，不能只看这个数字。
 
 **这一节的红线**：第一次发 `servoj` 必须有人手按急停；车里不放任何东西；
 不要跳过第 3 步的状态确认直接发运动。

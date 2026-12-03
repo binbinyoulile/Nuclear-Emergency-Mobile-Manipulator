@@ -207,6 +207,59 @@ def check_orientation_passthrough() -> list[str]:
     return []
 
 
+def check_fixed_base_rot_sync() -> list[str]:
+    """确认 ``mm_arm`` 与 ``mission_core`` 的固定基座镜像常量逐位一致。
+
+    真机侧 ``mm_arm`` 自己算逆解（不依赖 MuJoCo），它需要另一个 ``FIXED_BASE_ROT``。
+    两处各写一份，改一处漏一处的代价是机械臂安静地走到关于臂座镜像的位置——残差只有
+    几毫米，从画面和日志上都看不出来，但整段投放姿态全错。
+    """
+    import sys  # noqa: PLC0415
+
+    import mission_core  # noqa: PLC0415
+
+    source = str(PROJECT / "ros2_ws" / "src" / "mm_arm")
+    sys.path.insert(0, source)
+    try:
+        from mm_arm import kinematics as arm_kin  # noqa: PLC0415
+    except ImportError as exc:
+        return [f"无法导入 mm_arm 校验镜像常量：{exc}"]
+    finally:
+        sys.path.remove(source)
+    delta = float(abs(arm_kin.FIXED_BASE_ROT - mission_core.FIXED_BASE_ROT).max())
+    if delta != 0.0:
+        return [f"mm_arm.kinematics.FIXED_BASE_ROT 与 mission_core 不一致（最大差 {delta:g}）"]
+    return []
+
+
+def check_joint_names_sync() -> list[str]:
+    """确认 ``mm_arm`` 的关节名与仿真侧逐字一致。
+
+    两轨用同一组名字（顺序也一致），任何按名字消费 ``joint_states`` 的下游才不会错位。
+    """
+    import sys  # noqa: PLC0415
+
+    source = str(PROJECT / "ros2_ws" / "src" / "mm_arm")
+    sys.path.insert(0, source)
+    try:
+        from mm_arm import kinematics as arm_kin  # noqa: PLC0415
+    except ImportError as exc:
+        return [f"无法导入 mm_arm 校验关节名：{exc}"]
+    finally:
+        sys.path.remove(source)
+    wanted = [
+        "shoulder_pan_joint",
+        "shoulder_lift_joint",
+        "elbow_joint",
+        "wrist_1_joint",
+        "wrist_2_joint",
+        "wrist_3_joint",
+    ]
+    if list(arm_kin.JOINT_NAMES) != wanted:
+        return [f"mm_arm.JOINT_NAMES={arm_kin.JOINT_NAMES} 与任务层不一致"]
+    return []
+
+
 def main() -> int:
     failures = []
     for name, check in (
@@ -214,6 +267,8 @@ def main() -> int:
         ("仿真适配器", check_sim_adapters),
         ("start_fixed 换算链", check_start_fixed_chain),
         ("工具姿态透传", check_orientation_passthrough),
+        ("固定基座镜像常量", check_fixed_base_rot_sync),
+        ("关节名一致", check_joint_names_sync),
     ):
         try:
             problems = check()

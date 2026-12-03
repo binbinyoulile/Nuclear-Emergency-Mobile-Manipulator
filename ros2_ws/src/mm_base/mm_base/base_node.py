@@ -4,26 +4,39 @@
 ----
 1. 启动握手：清报警 → 使能 ×4 → 转速模式 ×4 → 零速；任一步应答超时就报错退出，
    绝不带着未知驱动器状态开始发速度；
-2. 订阅 ``/cmd_vel``，按 0.61 m 轮距拆成四轮目标转速，限幅后按 125 Hz 发 0x28 速度帧；
-3. 收 0x601..0x604 反馈，按 1.35 m 里程计轮距积分位姿，发布 ``/odom`` 与
-   ``/joint_states``；
-4. 故障码非零、/cmd_vel 超时、CAN 发送失败时停止运动并报错。
+2. 订阅 ``/{car}/wheel_command``（``mm_msgs/WheelCommand``，**左右轮角速度 rad/s**，
+   与任务层 ``ChassisInterface.set_wheels()`` 同量纲）拆成四轮目标转速，限幅后按
+   125 Hz 发 0x28 速度帧；
+3. 收 0x601..0x604 反馈，按 1.35 m 里程计轮距积分位姿，发布 ``/{car}/odom`` 与
+   ``/{car}/joint_states``；
+4. 故障码非零、指令超时、CAN 发送失败、**反馈断流**时停止运动并报错。
 
 话题
 ----
-- 订阅：``/cmd_vel``（geometry_msgs/Twist）
-- 发布：``/odom``（nav_msgs/Odometry，frame ``odom``，child ``base_link``）
-- 发布：``/joint_states``（sensor_msgs/JointState，4 个轮关节）
+- 订阅：``/{car}/wheel_command``（``mm_msgs/WheelCommand``，rad/s）
+- 订阅（可选）：``/cmd_vel``（``geometry_msgs/Twist``），遥控调试用，参数
+  ``enable_twist`` 默认关——两个入口同时开会互相打架，默认只认任务层那条；
+- 发布：``/{car}/odom``（``nav_msgs/Odometry``，frame ``map``）
+- 发布：``/{car}/joint_states``（``sensor_msgs/JointState``，4 个轮关节）
+
+**帧名必须是 ``map`` 而不是 ``odom``**：任务层把它当世界系用，仿真侧也是 ``map``。
+发 ``odom`` 会让两轨的位姿语义不一致（首跑时车看起来"莫名其妙往一个方向偏"）。
+
+``steer`` 字段的处理
+--------------------
+``WheelCommand`` 带一个前轮转角字段，那是仿真用转向节等效差速转弯的历史遗留。
+真车是四轮差速、没有转向节，转角**进不来**。本节点不会静默丢：启动时打一条 INFO
+说明，运行期每收到非零 ``steer`` 记一次 WARN（只记一次，不刷屏）。
 
 参数
 ----
-``can_interface``、``wheel_track``、``odom_wheel_track``、``max_speed``、
-``max_yaw_rate``、``publish_rate``、``backend``、``invert_side``、``cmd_timeout``、
-``startup_timeout``，含义见 docs/can_driver.md。
+``car``（默认 ``car1``）、``can_interface``、``wheel_track``、``odom_wheel_track``、
+``max_speed``、``max_yaw_rate``、``publish_rate``、``backend``、``invert_side``、
+``cmd_timeout``、``feedback_timeout``、``startup_timeout``，含义见 docs/can_driver.md。
 
 已知限制
 --------
-- 不做加减速规划：/cmd_vel 的阶跃会直接变成轮速阶跃，真机首跑必须小步给；
+- 不做加减速规划：指令阶跃会直接变成轮速阶跃，真机首跑必须小步给；
 - 只用驱动器内部速度环，没有厂家的转矩模式 + 125 Hz 上位 PI；
 - 只有里程计，没有发布 odom→base_link 的 TF（导航层需要时自行加）。
 
@@ -50,6 +63,7 @@ from mm_base.kinematics import (
     distance_to_wheel_angle,
     rpm_to_wheel_radps,
     twist_to_wheel_speeds,
+    wheel_radps_to_vendor,
     wheel_speeds_to_twist,
     yaw_to_quaternion,
 )
@@ -66,14 +80,21 @@ from mm_base.protocol import (
     run_startup_sequence,
     speed_value_frame,
 )
+from mm_msgs.msg import WheelCommand
 
-#: 关节名，顺序与驱动器 1..4（左前/右前/右后/左后）一致。
+#: 关节名，**顺序按仿真侧 ``WHEEL_JOINT_NAMES = [fl, fr, rl, rr]``**（``mobile_pick_place.py``）。
+#: 驱动器编号仍是厂家顺序 1..4 = 左前/右前/右后/左后，发布时重排——两轨顺序必须一致，
+#: 否则任何按 ``velocity[:4]`` 取值的下游都会把后轮接到对方身上，而且静默不报错。
 JOINT_NAMES = {
     1: "wheel_fl_joint",
     2: "wheel_fr_joint",
     3: "wheel_rr_joint",
     4: "wheel_rl_joint",
 }
+
+#: 发布 ``/joint_states`` 时的驱动器顺序：左前、右前、**左后(4) → 右后(3)**，
+#: 即与仿真侧 ``[fl, fr, rl, rr]`` 逐字一致。
+JOINT_PUBLISH_ORDER = (1, 2, 4, 3)
 
 
 def _qos_latest(depth: int = 1) -> QoSProfile:
@@ -113,6 +134,7 @@ class BaseCanNode(Node):
         """
         super().__init__("mm_base_node")
 
+        self.declare_parameter("car", "car1")
         self.declare_parameter("can_interface", "can0")
         self.declare_parameter("wheel_track", WHEEL_TRACK_CMD_M)
         self.declare_parameter("odom_wheel_track", ODOM_WHEEL_TRACK_M)
@@ -121,9 +143,12 @@ class BaseCanNode(Node):
         self.declare_parameter("publish_rate", 125.0)
         self.declare_parameter("backend", "socketcan")
         self.declare_parameter("invert_side", False)
+        self.declare_parameter("enable_twist", False)
         self.declare_parameter("cmd_timeout", 0.5)
+        self.declare_parameter("feedback_timeout", 0.25)
         self.declare_parameter("startup_timeout", 5.0)
 
+        self._car = str(self.get_parameter("car").value).strip().strip("/") or "car1"
         self._can_interface = str(self.get_parameter("can_interface").value)
         self._wheel_track = self._float_param("wheel_track")
         self._odom_wheel_track = self._float_param("odom_wheel_track")
@@ -132,13 +157,16 @@ class BaseCanNode(Node):
         self._publish_rate = self._float_param("publish_rate")
         self._backend_name = str(self.get_parameter("backend").value).strip().lower()
         self._invert_side = bool(self.get_parameter("invert_side").value)
+        self._enable_twist = bool(self.get_parameter("enable_twist").value)
         self._cmd_timeout = self._float_param("cmd_timeout")
+        self._feedback_timeout = self._float_param("feedback_timeout")
         self._startup_timeout = self._float_param("startup_timeout")
         self._validate_params()
 
         self.get_logger().info(
-            f"底盘 CAN 节点：backend={self._backend_name}, interface={self._can_interface}, "
-            f"wheel_track={self._wheel_track:.3f} m, odom_track={self._odom_wheel_track:.3f} m, "
+            f"底盘 CAN 节点 car={self._car}：backend={self._backend_name}, "
+            f"interface={self._can_interface}, wheel_track={self._wheel_track:.3f} m, "
+            f"odom_track={self._odom_wheel_track:.3f} m, "
             f"max_speed={self._max_speed:.2f} m/s, publish_rate={self._publish_rate:.0f} Hz"
         )
 
@@ -162,18 +190,33 @@ class BaseCanNode(Node):
         self._odom = DifferentialOdometry(self._odom_wheel_track)
         self._odom_ready = False
         self._fault_latched = False
+        #: 每个驱动器最后一次收到有效反馈的墙钟时间；超过 feedback_timeout 即锁存故障。
+        self._last_feedback = {n: 0.0 for n in range(1, 5)}
+        self._steer_warned = False
 
-        # —— /cmd_vel 缓存与看门狗 ——
-        self._cmd_linear = 0.0
-        self._cmd_angular = 0.0
-        self._got_cmd = False
+        # —— 指令缓存与看门狗 ——
+        self._wheel_radps = (0.0, 0.0)
+        self._twist = (0.0, 0.0)
+        self._got_wheel = False
+        self._got_twist = False
         self._last_cmd_time = time.monotonic()
         self._deadman_warned = False
         self._last_tick = time.monotonic()
 
-        self._odom_pub = self.create_publisher(Odometry, "/odom", _qos_latest(10))
-        self._joint_pub = self.create_publisher(JointState, "/joint_states", _qos_latest(10))
-        self.create_subscription(Twist, "/cmd_vel", self._on_cmd_vel, _qos_latest(10))
+        self._odom_pub = self.create_publisher(
+            Odometry, f"/{self._car}/odom", _qos_latest(10)
+        )
+        self._joint_pub = self.create_publisher(
+            JointState, f"/{self._car}/joint_states", _qos_latest(10)
+        )
+        self.create_subscription(
+            WheelCommand, f"/{self._car}/wheel_command", self._on_wheel_command, _qos_latest(10)
+        )
+        if self._enable_twist:
+            self.create_subscription(Twist, "/cmd_vel", self._on_cmd_vel, _qos_latest(10))
+            self.get_logger().warn(
+                "enable_twist=true：同时接受 /cmd_vel 遥控入口（调试用，任务运行时请关）"
+            )
         self._timer = self.create_timer(1.0 / self._publish_rate, self._on_timer)
 
     # -- 参数与后端 --------------------------------------------------------
@@ -228,8 +271,12 @@ class BaseCanNode(Node):
             raise ValueError("max_yaw_rate 不能为负")
         if self._cmd_timeout <= 0.0:
             raise ValueError("cmd_timeout 必须大于 0")
+        if self._feedback_timeout <= 0.0:
+            raise ValueError("feedback_timeout 必须大于 0")
         if self._startup_timeout <= 0.0:
             raise ValueError("startup_timeout 必须大于 0")
+        if not self._car:
+            raise ValueError("car 不能为空（话题前缀用，例如 car1）")
         if self._backend_name not in ("socketcan", "loopback"):
             raise ValueError("backend 只能是 'socketcan' 或 'loopback'")
 
@@ -249,8 +296,35 @@ class BaseCanNode(Node):
 
     # -- 回调 --------------------------------------------------------------
 
+    def _on_wheel_command(self, msg) -> None:
+        """缓存任务层的轮指令（rad/s）；非法值丢弃且不改变缓存。
+
+        参数：
+            msg: ``mm_msgs/WheelCommand``，``left``/``right`` 是左右轮角速度 rad/s，
+                ``steer`` 是前轮转角（真车没有转向节，见模块文档）。
+        重要性等级：A（速度指令入口）。
+        """
+        left = float(msg.left)
+        right = float(msg.right)
+        steer = float(msg.steer)
+        if not (math.isfinite(left) and math.isfinite(right) and math.isfinite(steer)):
+            self.get_logger().warn(
+                f"丢弃非法 wheel_command：left={left!r}, right={right!r}, steer={steer!r}"
+            )
+            return
+        if abs(steer) > 1e-6 and not self._steer_warned:
+            self._steer_warned = True
+            self.get_logger().warn(
+                f"收到非零前轮转角 {steer:.4f} rad，但真车是四轮差速、没有转向节，"
+                "该字段不参与控制（左右轮速已包含差速效果）。只提示这一次"
+            )
+        self._wheel_radps = (left, right)
+        self._got_wheel = True
+        self._last_cmd_time = time.monotonic()
+        self._deadman_warned = False
+
     def _on_cmd_vel(self, msg: Twist) -> None:
-        """缓存 /cmd_vel；非有限值直接丢弃并告警。
+        """缓存 /cmd_vel（``enable_twist:=true`` 时的调试入口）。
 
         参数：
             msg: Twist 消息，只使用 linear.x 与 angular.z。
@@ -265,10 +339,9 @@ class BaseCanNode(Node):
                 f"丢弃非法 /cmd_vel：linear.x={linear!r}, angular.z={angular!r}"
             )
             return
-        self._cmd_linear = linear
-        self._cmd_angular = angular
+        self._twist = (linear, angular)
+        self._got_twist = True
         self._last_cmd_time = time.monotonic()
-        self._got_cmd = True
         self._deadman_warned = False
 
     def _on_timer(self) -> None:
@@ -287,6 +360,7 @@ class BaseCanNode(Node):
         if self._backend is not None:
             self._backend.advance(min(dt, 0.1))
         self._drain_feedback()
+        self._check_feedback(now)
         targets = self._wheel_targets(now)
         if self._backend is not None:
             for driver in range(1, 5):
@@ -320,6 +394,7 @@ class BaseCanNode(Node):
 
             if feedback.encoder_counts is not None:
                 self._odom.update_counts({feedback.driver: feedback.encoder_counts})
+                self._last_feedback[feedback.driver] = time.monotonic()
                 if not self._odom_ready and self._odom.integrated_sets > 0:
                     self._odom_ready = True
                     self.get_logger().info("里程计已对齐四轮编码器，开始发布 /odom")
@@ -333,34 +408,66 @@ class BaseCanNode(Node):
                         "目标速度已清零；请断电排查后重启节点（本节点不自动清故障）"
                     )
 
+    def _check_feedback(self, now: float) -> None:
+        """任何一路反馈断流超过 ``feedback_timeout`` 就锁存故障并停车。
+
+        为什么必须查：四轮里程计要**四路齐**才积分，任一路断流时 ``/odom`` 会静默停在
+        最后一帧位姿上，而 ``/joint_states`` 和速度帧照常工作——车继续跑，任务层却拿着
+        一个冻住的位姿做路径跟随。这是"读不到状态就沿用旧值继续发指令"的完整形态。
+
+        参数：
+            now: ``time.monotonic()``。
+        重要性等级：A（真车唯一的位置来源）。
+        """
+        for driver in range(1, 5):
+            last = self._last_feedback[driver]
+            if last <= 0.0:
+                continue  # 从未收到过：交给 _odom_ready 判，不在这里误报
+            if now - last <= self._feedback_timeout:
+                continue
+            if not self._fault_latched:
+                self._fault_latched = True
+                self.get_logger().error(
+                    f"驱动器 {driver} 反馈中断 {now - last:.2f} s（> {self._feedback_timeout:.2f} s）："
+                    "目标速度已清零，/odom 停止更新。请检查 CAN 线/驱动器供电后重启节点"
+                )
+
     def _wheel_targets(self, now: float) -> dict[int, float]:
         """计算四个驱动器的目标线速度（厂家指令符号）。
 
         返回：
-            ``{驱动器号: m/s}``；故障、未收到过 /cmd_vel、看门狗超时时全 0。
+            ``{驱动器号: m/s}``；故障、未收到过指令、看门狗超时时全 0。
         """
         zero = {n: 0.0 for n in range(1, 5)}
         if self._fault_latched:
             return zero
-        if not self._got_cmd:
+        if not (self._got_wheel or self._got_twist):
             return zero
         if now - self._last_cmd_time > self._cmd_timeout:
             if not self._deadman_warned:
                 self._deadman_warned = True
                 self.get_logger().warn(
-                    f"/cmd_vel 超过 {self._cmd_timeout:.2f} s 未更新，目标速度清零"
+                    f"轮指令超过 {self._cmd_timeout:.2f} s 未更新，目标速度清零"
                 )
             return zero
 
-        left, right = twist_to_wheel_speeds(
-            self._cmd_linear,
-            self._cmd_angular,
-            wheel_track=self._wheel_track,
-            max_speed=self._max_speed,
-            max_yaw_rate=self._max_yaw_rate,
-            invert_side=self._invert_side,
-        )
-        return {1: left, 2: right, 3: right, 4: left}
+        if self._got_wheel:
+            frame_left, frame_right = wheel_radps_to_vendor(
+                self._wheel_radps[0],
+                self._wheel_radps[1],
+                max_speed=self._max_speed,
+                invert_side=self._invert_side,
+            )
+        else:
+            frame_left, frame_right = twist_to_wheel_speeds(
+                self._twist[0],
+                self._twist[1],
+                wheel_track=self._wheel_track,
+                max_speed=self._max_speed,
+                max_yaw_rate=self._max_yaw_rate,
+                invert_side=self._invert_side,
+            )
+        return {1: frame_left, 2: frame_right, 3: frame_right, 4: frame_left}
 
     def _publish_state(self) -> None:
         """发布 /odom 与 /joint_states。
@@ -376,7 +483,8 @@ class BaseCanNode(Node):
             qz, qw = yaw_to_quaternion(yaw)
             odom = Odometry()
             odom.header.stamp = stamp
-            odom.header.frame_id = "odom"
+            # 帧名必须是 map：任务层把它当世界系用，仿真侧也是 map。
+            odom.header.frame_id = "map"
             odom.child_frame_id = "base_link"
             odom.pose.pose.position.x = x
             odom.pose.pose.position.y = y
@@ -403,7 +511,7 @@ class BaseCanNode(Node):
         joints = JointState()
         joints.header.stamp = stamp
         joints.header.frame_id = "base_link"
-        for driver in range(1, 5):
+        for driver in JOINT_PUBLISH_ORDER:
             joints.name.append(JOINT_NAMES[driver])
             # wheel_distance 是车轮前进距离（右轮已按符号还原）。
             joints.position.append(

@@ -103,9 +103,12 @@ DEFAULT_MOVEJ_SPEED = 0.6
 #: ``stopj`` 减速度，rad/s²。
 DEFAULT_STOP_ACCEL = 2.0
 
-#: 夹爪宽度范围 mm（RG2 datasheet 行程 0~110，留 10 mm 余量避免顶死）。
+#: 夹爪宽度范围 mm（RG2 datasheet 行程 0~110）。
+#:
+#: 上限必须是 **110** 而不是 100：任务层的 ``FINGER_OPEN = 0.055`` 是半开度，
+#: 折算成 RG2 全宽正好 110 mm；写 100 会让"每次张爪"都抛 ProtocolError。
 GRIPPER_WIDTH_MIN_MM = 1.0
-GRIPPER_WIDTH_MAX_MM = 100.0
+GRIPPER_WIDTH_MAX_MM = 110.0
 
 #: 夹持力范围 N（RG2 datasheet 3~40 N）。
 GRIPPER_FORCE_MIN_N = 3.0
@@ -226,6 +229,13 @@ def servoj_script(
     """
     if len(q) != DOF:
         raise ProtocolError(f"servoj 需要 {DOF} 个关节角，收到 {len(q)}")
+    # 绝对限位也在这里再拦一次：check_joint_delta 只管"每帧挪多少"，管不住
+    # "一帧一帧挪到越界位置"。直接调本函数的调用方（自检、将来的脚本）也受益。
+    from mm_arm.kinematics import within_limits
+
+    ok, why = within_limits(q)
+    if not ok:
+        raise ProtocolError(f"servoj 目标越界：{why}")
     if not (MIN_SERVO_PERIOD <= period <= MAX_SERVO_PERIOD):
         raise ProtocolError(
             f"servoj 周期必须在 {MIN_SERVO_PERIOD}~{MAX_SERVO_PERIOD} s，收到 {period}"
@@ -250,9 +260,14 @@ def movej_script(
         raise ProtocolError(f"movej 需要 {DOF} 个关节角，收到 {len(q)}")
     if accel <= 0 or speed <= 0:
         raise ProtocolError(f"加速度与速度必须为正，收到 a={accel} v={speed}")
-    # 逐轴限幅：UR 允许 ±2π，但超过一圈说明关节角没归一化（历史 bug 来源）
-    clipped = tuple(max(-2 * math.pi, min(2 * math.pi, v)) for v in q)
-    return f"movej({_fmt(clipped)}, a={accel:.3f}, v={speed:.3f})"
+    # UR 允许 ±2π，越界说明关节角没归一化（历史 bug 来源）。**抛异常而不是钳位**：
+    # 钳位会让臂安静地走到一个不是你要的位置，比停下来危险得多。
+    for index, value in enumerate(q):
+        if not math.isfinite(value) or abs(value) > 2 * math.pi:
+            raise ProtocolError(
+                f"movej 第 {index + 1} 轴 {value} rad 超出 ±2π（关节角未归一化？）"
+            )
+    return f"movej({_fmt(tuple(q))}, a={accel:.3f}, v={speed:.3f})"
 
 
 def stopj_script(accel: float = DEFAULT_STOP_ACCEL) -> str:

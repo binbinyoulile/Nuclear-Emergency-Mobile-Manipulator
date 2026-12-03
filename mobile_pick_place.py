@@ -458,13 +458,15 @@ class ArmMotion:
         target_pos_fixed: np.ndarray,
         duration: float,
         target_quat: np.ndarray = TARGET_QUAT,
-    ) -> None:
+    ) -> float:
         """启动到固定基座坐标系目标位姿的平滑运动。
 
 参数：
     target_pos_fixed: 固定基座坐标系目标位置，shape=(3,)，单位 m。
     duration: 插值时长，单位 s；小于 1e-6 时按 1e-6 处理。
     target_quat: 目标姿态四元数 wxyz。
+返回：
+    IK 位置残差，单位 m（调用方可以据此拒绝不可达目标）。
 副作用：
     求解 IK 并更新 q_start、q_target、q_hold、active 等状态，同时打印 IK 残差。
 异常：
@@ -485,19 +487,22 @@ class ArmMotion:
             f"  arm IK fixed={np.round(target_pos_fixed, 3)} "
             f"err={error * 1000:.2f} mm"
         )
+        return float(error)
 
-    def start_world(self, target_world: np.ndarray, duration: float) -> None:
+    def start_world(self, target_world: np.ndarray, duration: float) -> float:
         """把世界坐标目标转换后启动机械臂运动。
 
 参数：
     target_world: 世界坐标位置，shape=(3,)，单位 m。
     duration: 插值时长，单位 s。
+返回：
+    IK 位置残差，单位 m。
 副作用：
     打印目标位置并更新机械臂运动状态。
 重要性等级：A"""
         target_fixed, quat_fixed = world_target_to_fixed(target_world)
         print(f"  arm target world={np.round(target_world, 3)}")
-        self.start_fixed(target_fixed, duration, quat_fixed)
+        return self.start_fixed(target_fixed, duration, quat_fixed)
 
     def update(self, dt: float) -> None:
         """推进一帧机械臂平滑插值。

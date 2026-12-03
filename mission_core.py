@@ -173,6 +173,10 @@ STEEL_ROI_Y = (TARGET_ZONE_Y_MIN + 0.04, TARGET_ZONE_Y_MAX - 0.04)
 # 因此从原点量起：到粗端端面 16.2 mm、到细端末端 185.2 mm。采样时必须让整根杆
 # 都留在搜索窗内——杆一戳出窗，观测位就会拍不全（粗端判错、误差约一个杆长），
 # 测量位甚至分割不到。那是测试用例本身不合理，不是控制或视觉算法的问题。
+#
+# 这两个长度只有**这一份**定义：落桶判据里的 ROD_THICK_TIP/ROD_THIN_TIP 直接由它们
+# 赋值（下面 §落桶验收 一节），不再各写一组数字——2026-12-03 审计发现过两份同值常量
+# 分头使用，采样范围与落桶判据各读一份，改一处漏一处的典型形态。
 ROD_BACK_HALF = 0.0162
 ROD_FRONT_HALF = 0.1852
 OBJECT_SPAWN_MARGIN = 0.015
@@ -232,8 +236,9 @@ PLACE_SETTLE_TIME = 2.0
 # 质心偏十几毫米就有一头探出桶口；而杆立着时只占 Ø6 一小块，质心偏 100 mm 也还在桶内。
 # 同一条容差对两种姿态自相矛盾（实测 ROS 侧杆会被甩成竖直落入），因此改成几何判据。
 BUCKET_MOUTH_RADIUS = 0.20              # 桶口内接圆半径（32 边形内切圆，Ø400）
-ROD_THIN_TIP = 0.1852                   # body 原点 → 细端尖端（碰撞体实测）
-ROD_THICK_TIP = 0.0162                  # body 原点 → 粗端尖端
+# 与上面采样窗口用的是同一对常量，不另存数字（见 §对象长度 一节的说明）。
+ROD_THIN_TIP = ROD_FRONT_HALF           # body 原点 → 细端尖端（碰撞体实测）
+ROD_THICK_TIP = ROD_BACK_HALF           # body 原点 → 粗端尖端
 ROD_RADIUS = 0.003                      # 粗端半径
 BUCKET_EDGE_MARGIN = 0.003              # 端点离桶口内壁至少留这么多
 BUCKET_FLOOR_MARGIN = 0.02              # 端点允许低于桶底平面的量
@@ -632,12 +637,19 @@ class PathFollower:
         car.right_cmd += COMMAND_RAMP * (right_target - car.right_cmd)
         car.steer_cmd += COMMAND_RAMP * (steer_target - car.steer_cmd)
         car.set_wheels(car.left_cmd, car.right_cmd, car.steer_cmd)
-        # 卡死告警：距航点还很远却没有前进速度，超过 STALL_WARN_TIME 打一行，
+        # 卡死告警：距航点还很远却没有**实际**前进速度，超过 STALL_WARN_TIME 打一行，
         # 不用等 waypoint 超时才在错误信息里看到。
+        #
+        # 判据必须用实测速度 ``car.speed()``：``forward`` 是**指令**速度，它有个
+        # 0.15 m/s 的下限（上面 goal_speed 那一支），斜坡 0.1 s 就追上，所以
+        # ``abs(forward) < STALL_WARN_SPEED`` 结构上永远不成立——旧版本这条告警
+        # 一次都不会打出来。实测 seed 1 的失败状态：yaw 误差 −29.5°、距航点 6.56 m、
+        # 实测 speed=0.00，车顶在障碍上直到航点超时，日志里一个字都没有。
+        measured_speed = float(car.speed())
         stuck = (
             not pivoting
             and distance > STALL_WARN_ERR
-            and abs(forward) < STALL_WARN_SPEED
+            and abs(measured_speed) < STALL_WARN_SPEED
         )
         if not stuck:
             self._stall_since = None
@@ -652,7 +664,8 @@ class PathFollower:
             print(
                 f"  [{car.name}] WARNING 原地磨 "
                 f"{self.clock.now - self._stall_since:.1f} s："
-                f"speed={forward:.2f}, 距航点 {distance:.2f} m, "
+                f"实测 speed={measured_speed:.2f}（指令 {forward:.2f}）, "
+                f"距航点 {distance:.2f} m, "
                 f"heading_err={np.rad2deg(heading_error):.0f}°, "
                 f"blocked={int(car.lidar.front_blocked)}, "
                 f"detour={int(self.avoid_active)}, fmin={car.lidar.front_min:.2f}"
@@ -810,6 +823,7 @@ class ReverseStraightFollower:
         target_y: float,
         clock: Clock,
         max_speed: float = 0.55,
+        timeout: float = 90.0,
     ) -> None:
         """初始化倒车目标 Y、最大速度和状态。
 
@@ -818,12 +832,15 @@ class ReverseStraightFollower:
     target_y: 世界 Y 目标，单位 m。
     clock: 帧时钟。
     max_speed: 倒车最大速度，单位 m/s，内部按负速度指令使用。
+    timeout: 超时，单位 s；超过即抛 RuntimeError。
 重要性等级：B"""
         self.car = car
         self.target_y = float(target_y)
         self.clock = clock
         self.max_speed = float(max_speed)
         self.done = False
+        self.start_time = clock.now
+        self.timeout = float(timeout)
         start_pos, start_yaw = car.pose()
         # 锁定起步时的车道与朝向：倒车若只“沿车头方向”走，3~5° 的航向残差
         # 在 2.4 m 行程上会横向漂 0.2 m，两车会互相逼近。
@@ -847,6 +864,17 @@ class ReverseStraightFollower:
         if self.done:
             return True
         car = self.car
+        # 超时必须在**判定到达之前**：这个循环是唯一没有外部截止条件的阻塞循环，
+        # 后向净空 <0.60 m 时 ``speed=0``（下面第 5 行），而 ``done`` 只看 Y 坐标——
+        # 车一旦被顶住就永远到不了，整个任务静默挂死、连异常都没有。
+        if self.clock.now - self.start_time > self.timeout:
+            car.set_wheels(0.0, 0.0, 0.0)
+            pos_now, _ = car.pose()
+            raise RuntimeError(
+                f"{car.name} 直线倒车超时（{self.timeout:.0f} s）："
+                f"目标 Y={self.target_y:.2f}，当前 Y={pos_now[1]:.2f}；"
+                "多半是后向净空不足被顶住"
+            )
         if self.clock.now - car.lidar.last_scan_time >= 0.50:
             car.lidar.scan()
         pos, yaw = car.pose()
@@ -1249,13 +1277,18 @@ def choose_grasp_spin(
     io: RobotIO,
     target_world: np.ndarray,
     candidates: tuple[float, ...] = GRASP_SPIN_CANDIDATES_DEG,
+    grasp: np.ndarray | None = None,
 ) -> float:
     """在候选工具自旋角中寻找 IK 残差和关节舒适度最优值。
 
 参数：
     io: 任务层硬件端口，逆解走 ArmInterface.solve_ik。
-    target_world: 世界坐标目标，shape=(3,)，单位 m。
+    target_world: 世界坐标目标（通常是 approach 点），shape=(3,)，单位 m。
     candidates: 候选绕工具 Z 轴旋转角，单位 deg。
+    grasp: 真正的抓取点（世界系）。**给了就两点都测，取较差的残差做判据**——
+        实际下探到的是 grasp，只在 approach 上判可达会漏掉下面 0.17 m 的不可达。
+        实测 approach 与 grasp 的 IK 残差不同（seed 0：2.10/3.51 mm vs 2.96/3.55 mm），
+        用 approach 单点判据等于在数值噪声里选，不是在"可达/不可达"里选。
 返回：
     最优角度，单位 deg。
 异常：
@@ -1270,6 +1303,7 @@ def choose_grasp_spin(
     best_error = float("inf")
     best_comfort = float("inf")
     best_score = float("inf")
+    best_quat = np.asarray(TARGET_QUAT, dtype=float)
     for angle_deg in candidates:
         q_candidate = (
             q_base * Rotation.from_euler(GRASP_SPIN_AXIS, np.deg2rad(angle_deg))
@@ -1284,6 +1318,7 @@ def choose_grasp_spin(
             best_error = error
             best_comfort = comfort
             best_angle = angle_deg
+            best_quat = q_candidate
     print(
         f"  tool-spin selected: {best_angle:+.1f} deg, "
         f"IK residual={best_error * 1000:.2f} mm, "
@@ -1293,6 +1328,17 @@ def choose_grasp_spin(
         raise RuntimeError(
             f"no reachable equivalent grasp orientation, best error={best_error * 1000:.2f} mm"
         )
+    if grasp is not None:
+        # 真正下探到的是 grasp，不是 approach。只在**选定的角度**上补测一次，
+        # 不逐个候选测两遍——ROS 侧每次 solve_ik 是一次服务往返（慢虚拟机上 1~2 s），
+        # 候选数 ×2 会把这段的墙钟时间翻倍，进而把 `/clock` 帧同步逼到超时。
+        _, grasp_error = io.arm.solve_ik(grasp, best_quat)
+        print(f"  grasp 点 IK residual={grasp_error * 1000:.2f} mm")
+        if grasp_error > 0.005:
+            raise RuntimeError(
+                f"grasp 点不可达：残差 {grasp_error * 1000:.2f} mm"
+                f"（选中自旋角 {best_angle:+.1f}°）"
+            )
     return float(best_angle)
 
 
@@ -1362,7 +1408,7 @@ def execute_grasp_concurrent(
     grasp = np.array([target_pos[0], target_pos[1], GRASP_WORLD_Z])
     lift = np.array([target_pos[0], target_pos[1], LIFT_WORLD_Z])
 
-    spin_deg = choose_grasp_spin(io, approach)
+    spin_deg = choose_grasp_spin(io, approach, grasp=grasp)
     start_arm_world_flexible(io, approach, APPROACH_TIME, spin_deg)
     run_arm_motion_concurrent(io, follower)
     start_arm_world_flexible(io, grasp, DESCEND_TIME, spin_deg)
@@ -1732,6 +1778,10 @@ class DualCarMission:
             CAR1_SEARCH_PATH,
             final_tolerance=0.12,
             max_speed=CRUISE_SPEED,
+            # 搜索段全长约 19.5 m，走的是同样的巡航速度，所以超时也要按同一套
+            # "距离 ÷ 速度" 预算给。用 drive_path 的默认 55 s 会低估 28 s
+            # （leg_timeout(19.5, 0.80) ≈ 83 s），慢机器上正常行驶会被判超时。
+            waypoint_timeout=leg_timeout(19.5, CRUISE_SPEED),
         )
         observation_pos, observation_yaw = self.car1.pose()
         # 抵达观测位的总览截图：此时雷达点云、两车与目标都在画面里，

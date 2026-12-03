@@ -158,8 +158,10 @@ mobile_manipulator/
 ├── scripts/run_matrix.py    # 多 seed 回归矩阵（CSV + 每 seed 日志）
 ├── scripts/compare_metrics.py  # 两份回归 CSV 逐指标对比
 ├── scripts/check_ports.py   # 两个后端是否都实现了全部端口（漏方法在构造时即报错）
-├── scripts/check_docs.py    # 文档一致性断言：夹取高度/速度三档/ROS 包数是否与代码一致（改数据后跑一下）
+├── scripts/check_docs.py    # 文档一致性断言：夹取高度/速度三档/ROS 包数/脚本与 launch 清单
 ├── scripts/check_rg2_model.py  # RG2 模型自检：关节行程、稳态夹持力、夹持后滑移
+├── scripts/check_ros_contract.py  # ROS 话题/服务契约静态校验：发布者与订阅者的名字、类型必须对得上
+├── scripts/check_arm_kinematics.py  # mm_arm 的纯 numpy 正逆解与 MuJoCo 模型逐点对拍
 ├── scripts/run_ros_matrix.py  # 轨道 B（ROS 多 seed）并行回归，CSV 与轨道 A 同构
 ├── scripts/bench_chassis.py   # 架空台架：量轮径/轮距/死区/左右一致性（真车第一件事）
 ├── scripts/check_lidar_geometry.py  # 雷达摘要的几何自检（扇区边界、地面门限等 20 个用例）
@@ -302,7 +304,9 @@ geom 一一对应，改一处必须同步另一处。
 | `scripts/bench_real.py` | **真机首跑自检**：CAN 接口/位速率 → 启动握手 → 单轮反馈频率 → 四轮方向 → 起转门限 → 里程计直线吻合度 → 雷达/关节话题，每步打印期望/实测/合格线并存 CSV | 先干跑：`python scripts/bench_real.py --backend loopback`（不需要车）；真机（**轮子先架空**）：`sudo python3 scripts/bench_real.py --backend socketcan --can can0`，量过实际距离就加 `--measured 1.982` |
 | `docs/real_machine_first_run.md` | **一页操作卡**：到场前确认四件事、接线、拉起 can0、跑自检、里程计校准、收尾、红线、以及"哪几步可以远程代做" | 车到手那天照着做，每一步都写了"应该看到什么" |
 | `ros2_ws/src/mm_base` | **真车底盘 CAN 驱动**：厂家 `0x101–0x104`/`0x601–0x604` 协议、125 Hz 速度环、四轮差速里程计、超时保护 | 先在虚拟机上 `ros2 run mm_base selftest`（112 条断言，无需硬件）；节点用 `-p backend:=loopback` 空跑，上车换 `-p backend:=socketcan -p can_interface:=can0`。细节见 `docs/can_driver.md` |
-| `ros2_ws/src/mm_arm` | **真机机械臂驱动**：30001 发 URScript（`servoj` 流 / `movej` / `stopj`）、30003 收实时状态、29999 dashboard；RG2 夹爪走 URCap 的 `RG2(宽度, 力度)`；带单帧关节增量限幅与目标看门狗 | `python -m mm_arm.selftest`（20 条断言，无需控制柜）；节点 `ros2 run mm_arm arm_node --ros-args -p backend:=loopback` 空跑，真机换 `-p backend:=socket -p ur_host:=<控制器IP>`。**ROS 侧尚未在虚拟机上构建验证**（协议层已验） |
+| `ros2_ws/src/mm_arm` | **真机机械臂驱动**：30001 发 URScript（`servoj` 流 / `movej` / `stopj`）、30003 收实时状态、29999 dashboard；RG2 夹爪走 URCap 的 `RG2(宽度, 力度)`；**纯 numpy 正逆解**（与 MuJoCo 逐点对拍）、绝对关节限位、**锁存急停**、脚本发送 50 ms 超时 | `python -m mm_arm.selftest`（26 条断言，无需控制柜）；`python scripts/check_arm_kinematics.py`（正解/往返/限位三组对拍）；节点 `ros2 run mm_arm arm_node --ros-args -p backend:=loopback` 空跑，真机换 `-p backend:=socket -p ur_host:=<控制器IP>`。ROS 侧已在 Ubuntu 22.04 + Humble 上 `colcon build` 通过、节点空跑与话题/服务齐全已验；**尚未接真实控制柜** |
+| `scripts/check_ros_contract.py` | **话题/服务契约静态校验**：把 7 个包里所有 `create_publisher/subscription/service/client` 抽出来，核对"谁发谁收、类型是否一致"。2026-12-03 的审计就是靠它发现"夹爪与底盘两条真机链路一次都不会通"——两边各自都能跑，只有把发布端与订阅端放在一起看才暴露 | `python scripts/check_ros_contract.py`（不需要 ROS）；改任何话题名或消息类型后必须跑 |
+| `ros2_ws/src/mm_bringup/launch/real_mission.launch.py` | **真机一键拉起**：底盘 + 机械臂 + 感知 + 任务（`clock_source:=wall`，因为真机没有 `/clock`） | `ros2 launch mm_bringup real_mission.launch.py ur_host:=<IP>`。**从未在真机上跑过**；默认 `mission:=false`，只起驱动。缺口见 `docs/real_machine_gap.md` |
 | `scripts/bench_chassis.py` | 架空/落地量死区、真实轮径（含打滑）、有效轮距、左右一致性、原地转效率 | `python scripts/bench_chassis.py --backend sim` 先自检；真车后端接上后换 `--backend real` |
 | `docs/real_machine_calibration.md` | 每个安装量要测到多准、为什么、按什么顺序 | 标定时照表执行（轮径 0.5%、相机位置 2 mm / 姿态 0.1°、雷达位置 5 cm） |
 | `mm_perception/lidar_summary` | 真车思岚 A2 的 2D 扫描（或三维点云）→ 任务层要的 8 个避障派生量 | `input:=scan`（真车）/`cloud`（仿真）；`mode:=publish` 发 `/carN/obstacle_summary`，仿真里用 `lidar_summary:=true` 与桥逐帧对照 |

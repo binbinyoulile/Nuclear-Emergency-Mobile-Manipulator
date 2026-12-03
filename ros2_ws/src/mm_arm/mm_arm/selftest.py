@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import sys
 
+from mm_arm import kinematics
 from mm_arm.backend import BackendUnavailable, UrLoopbackBackend, UrSocketBackend
 from mm_arm.protocol import (
     DEFAULT_MOVEJ_ACCEL,
     DEFAULT_MOVEJ_SPEED,
     DOF,
     GRIPPER_FORCE_MAX_N,
+    GRIPPER_WIDTH_MAX_MM,
+    GRIPPER_WIDTH_MIN_MM,
     MIN_PACKET_LEN,
     ProtocolError,
     UrState,
@@ -125,6 +128,44 @@ def main() -> int:
         check("正常增量放行", "0.005 rad 通过", True, "通过")
     except ProtocolError as exc:
         check("正常增量放行", "0.005 rad 通过", False, f"误拦：{exc}")
+
+    # ---- 3b. 绝对关节限位（增量闸门管不住"一帧一帧挪到越界") ----------------
+    ok, why = kinematics.within_limits([0.0, 0.0, 0.0, 0.0, 0.0, 7.0])
+    check(
+        "越界关节角拦截",
+        "wrist_3=7.0 rad 判非法",
+        not ok,
+        why or "（没有拦住）",
+    )
+    ok, _ = kinematics.within_limits([0.0, -1.0, 0.5, 0.0, 0.0, 0.0])
+    check("正常关节角放行", "常用姿态判合法", ok, "通过" if ok else "误拦")
+    expect_error(
+        lambda: servoj_script((0.0, 0.0, 0.0, 0.0, 0.0, 7.0), period=0.02),
+        "servoj 绝对限位",
+        "越界目标抛 ProtocolError",
+    )
+    expect_error(
+        lambda: movej_script((0.0, 0.0, 0.0, 0.0, 0.0, 9.0)),
+        "movej 不静默钳位",
+        "±2π 外抛 ProtocolError",
+    )
+
+    # ---- 3c. 夹爪量纲：半开度 m → RG2 全宽 mm -----------------------------
+    # 任务层 FINGER_OPEN = 0.055（半开度）→ RG2 全宽 110 mm，必须放行；
+    # 上限写成 100 会让"每次张爪"都抛 ProtocolError（2026-12-03 修的）。
+    width = 0.055 * 2000.0
+    try:
+        rg2_grip_script(width, 30.0)
+        check("张爪端量纲换算", "0.055 m → 110 mm 放行", True, f"{width:.0f} mm 已放行")
+    except ProtocolError as exc:
+        check("张爪端量纲换算", "0.055 m → 110 mm 放行", False, f"误拦：{exc}")
+    closed = 0.0005 * 2000.0
+    check(
+        "闭爪端量纲换算",
+        "0.0005 m → 1 mm 在行程内",
+        GRIPPER_WIDTH_MIN_MM <= closed <= GRIPPER_WIDTH_MAX_MM,
+        f"{closed:.1f} mm ∈ [{GRIPPER_WIDTH_MIN_MM}, {GRIPPER_WIDTH_MAX_MM}]",
+    )
 
     # ---- 4. 状态包解析 ---------------------------------------------------
     short = b"\x00" * (MIN_PACKET_LEN - 1)

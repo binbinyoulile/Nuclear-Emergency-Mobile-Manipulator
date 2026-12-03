@@ -34,20 +34,43 @@ __all__ = [
     "RosPerception",
 ]
 
+#: 仿真侧 ``/joint_states`` 的轮关节顺序（``mobile_pick_place.WHEEL_JOINT_NAMES``）。
+#: 真机驱动必须发布同样的顺序；这里按名字查表，顺序写错也不会静默接反。
+SIM_WHEEL_ORDER = (
+    "wheel_fl_joint",
+    "wheel_fr_joint",
+    "wheel_rl_joint",
+    "wheel_rr_joint",
+)
+
 
 class RosClock(Clock):
-    """虚拟时钟：``step()`` 阻塞到仿真推进一帧。
+    """任务时钟：``step()`` 停到下一帧。
 
-    仿真时间由 mm_sim_bridge 发布，``step()`` 等到 ``/clock`` 递增即返回，
-    因此任务层的每一轮"读状态 → 算指令 → 写指令"都恰好对应一个 20 ms 控制帧。
+    ``clock_source:=sim``（默认）——仿真时间由 ``mm_sim_bridge`` 发布，``step()`` 等到
+    ``/clock`` 递增即返回，所以每一轮"读状态 → 算指令 → 写指令"恰好对应一个 20 ms 控制帧。
+
+    ``clock_source:=wall``——真机没有仿真桥，也就没有 ``/clock``。这时 ``step()`` 按墙钟
+    定时：睡到 ``上一帧 + frame_dt`` 再返回。**这不是"把仿真时间换成墙钟时间"的偷懒**：
+    任务层的所有 wait/插值都以 ``clock.dt`` 为步长，真机上必须有东西推进它，否则
+    ``wait_next_frame()`` 会一直等一个永远不会来的 ``/clock``，60 s 后 ``wait_ready``
+    超时、节点退出——那天实测就是这么挂的。
 
     每帧把两车最近一次轮速指令重发一遍：桥的帧同步要求每帧各收到一条
     ``wheel_command``，而任务层在机械臂动作、视觉等待等阶段不会重新下发底盘指令
     （仿真里 ctrl 会一直保持，话题里不会）。重发等于把"指令保持"这个语义补齐。
     """
 
-    def __init__(self, node) -> None:
+    def __init__(self, node, source: str = "sim") -> None:
         self._node = node
+        self._source = str(source).strip().lower() or "sim"
+        if self._source not in ("sim", "wall"):
+            raise ValueError(f"clock_source 只能是 sim / wall，收到 {source!r}")
+        self._deadline = 0.0
+
+    @property
+    def source(self) -> str:
+        return self._source
 
     @property
     def now(self) -> float:
@@ -157,10 +180,24 @@ class RosChassis(ChassisInterface):
         self._node.publish_wheel(self._index, left, right, steer)
 
     def wheel_speeds(self) -> np.ndarray:
+        """实测四轮角速度，**按关节名查表**而不是按位置切片。
+
+        两轨的 ``/joint_states`` 顺序必须一致（``mm_base`` 已按仿真侧
+        ``WHEEL_JOINT_NAMES = [fl, fr, rl, rr]`` 重排），但按名字取是唯一能真正防住
+        "后轮接反"的写法——按下标取时，顺序一错只会静默给出对方的值。
+
+        返回：
+            4 维数组，顺序固定为 ``[左前, 右前, 左后, 右后]``（与仿真侧一致）；
+            缺状态时返回全零（速度只用于展示与告警，不参与控制律）。
+        """
         state = self._node.chassis_joint(self._index)
         if state is None:
             return np.zeros(4, dtype=float)
-        return np.asarray(state.velocity[:4], dtype=float)
+        by_name = dict(zip(state.name, state.velocity))
+        out = np.zeros(4, dtype=float)
+        for index, joint in enumerate(SIM_WHEEL_ORDER):
+            out[index] = float(by_name.get(joint, 0.0))
+        return out
 
     def contacts_with(self, other) -> int:
         return int(self._node.contacts)
@@ -182,8 +219,19 @@ class RosArm(ArmInterface):
         self._hold_q: np.ndarray | None = None
 
     def joint_positions(self) -> np.ndarray:
+        """实测关节角。
+
+        异常：
+            RuntimeError: 还没收到 ``/car1/arm/joint_states``。
+
+        **不能返回全零**：这个值同时是 ``JointTrajectory`` 的起点和
+        ``choose_grasp_spin`` 的 travel 惩罚项，凭空给一组 0 会让任务层在捏造的姿态上
+        做"选最优抓取自旋角"的决策——而且看起来一切正常。
+        """
         q = self._node.arm_joint_positions()
-        return np.zeros(6) if q is None else q.copy()
+        if q is None:
+            raise RuntimeError("尚未收到 /car1/arm/joint_states，无法确定当前关节角")
+        return q.copy()
 
     def set_joint_targets(self, q: np.ndarray) -> None:
         self._traj = None

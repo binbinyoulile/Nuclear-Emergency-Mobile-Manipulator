@@ -79,6 +79,57 @@ def wrap_angle(angle: float) -> float:
     return (value + math.pi) % (2.0 * math.pi) - math.pi
 
 
+def wheel_radps_to_vendor(
+    left_radps: float,
+    right_radps: float,
+    wheel_radius: float = WHEEL_RADIUS_M,
+    max_speed: float = 1.0,
+    invert_side: bool = False,
+) -> tuple[float, float]:
+    """把任务层的 ``WheelCommand``（左右轮角速度 rad/s）换成厂家指令线速度 m/s。
+
+    为什么需要这一层
+    ----------------
+    任务层发的 ``WheelCommand.left/right`` 是**车轮角速度**（rad/s，前进为正），
+    那是 ``mission_core`` 用 ``forward / WHEEL_RADIUS`` 算出来的；而本包内部、
+    以及厂家 CAN 帧，都是**线速度** m/s。直接换个话题名把 rad/s 当 m/s 用，
+    车速会小成 1/0.1525 ≈ 6.6 分之一——车几乎不动，而且没人看得出为什么。
+
+    公式：
+
+        v_left  = left_radps  · r
+        v_right = -(right_radps · r)      ← 指令帧右轮取负（电机镜像安装）
+
+    参数：
+        left_radps: 左轮目标角速度 rad/s，前进为正。
+        right_radps: 右轮目标角速度 rad/s，前进为正。
+        wheel_radius: 车轮半径 m，默认 0.1525。
+        max_speed: 单轮线速度限幅 m/s。
+        invert_side: True 时左右两侧指令同时取反。
+    返回：
+        ``(left, right)``，单位 m/s，**已是指令帧符号**（前进时 right 为负）。
+    异常：
+        ValueError: 输入非有限、半径/限速非正。
+    重要性等级：A。
+    """
+    left = _finite(left_radps, "left_radps")
+    right = _finite(right_radps, "right_radps")
+    radius = _finite(wheel_radius, "wheel_radius")
+    limit = _finite(max_speed, "max_speed")
+    if radius <= 0.0:
+        raise ValueError("wheel_radius 必须大于 0")
+    if limit <= 0.0:
+        raise ValueError("max_speed 必须大于 0")
+
+    v_left = max(-limit, min(limit, left * radius))
+    v_right = max(-limit, min(limit, right * radius))
+    frame_left = v_left
+    frame_right = -v_right
+    if invert_side:
+        frame_left, frame_right = -frame_left, -frame_right
+    return frame_left, frame_right
+
+
 def twist_to_wheel_speeds(
     linear: float,
     angular: float,
