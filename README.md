@@ -164,7 +164,7 @@ mobile_manipulator/
 ├── scripts/bench_chassis.py   # 架空台架：量轮径/轮距/死区/左右一致性（真车第一件事）
 ├── scripts/check_lidar_geometry.py  # 雷达摘要的几何自检（扇区边界、地面门限等 20 个用例）
 ├── reports/                 # regression.csv（入库）、baselines/ 历史基线、logs/（本地忽略）
-├── ros2_ws/src/             # ROS 2 六包：mm_msgs / mm_sim / mm_mission / mm_perception / mm_base / mm_bringup
+├── ros2_ws/src/             # ROS 2 七包：mm_msgs / mm_sim / mm_mission / mm_perception / mm_arm / mm_base / mm_bringup
 ├── docs/screenshots/        # 5 张核心展示截图
 ├── docs/ros2_stage1_design.md  # 阶段 1 节点/话题/消息设计
 ├── requirements.txt
@@ -302,6 +302,7 @@ geom 一一对应，改一处必须同步另一处。
 | `scripts/bench_real.py` | **真机首跑自检**：CAN 接口/位速率 → 启动握手 → 单轮反馈频率 → 四轮方向 → 起转门限 → 里程计直线吻合度 → 雷达/关节话题，每步打印期望/实测/合格线并存 CSV | 先干跑：`python scripts/bench_real.py --backend loopback`（不需要车）；真机（**轮子先架空**）：`sudo python3 scripts/bench_real.py --backend socketcan --can can0`，量过实际距离就加 `--measured 1.982` |
 | `docs/real_machine_first_run.md` | **一页操作卡**：到场前确认四件事、接线、拉起 can0、跑自检、里程计校准、收尾、红线、以及"哪几步可以远程代做" | 车到手那天照着做，每一步都写了"应该看到什么" |
 | `ros2_ws/src/mm_base` | **真车底盘 CAN 驱动**：厂家 `0x101–0x104`/`0x601–0x604` 协议、125 Hz 速度环、四轮差速里程计、超时保护 | 先在虚拟机上 `ros2 run mm_base selftest`（112 条断言，无需硬件）；节点用 `-p backend:=loopback` 空跑，上车换 `-p backend:=socketcan -p can_interface:=can0`。细节见 `docs/can_driver.md` |
+| `ros2_ws/src/mm_arm` | **真机机械臂驱动**：30001 发 URScript（`servoj` 流 / `movej` / `stopj`）、30003 收实时状态、29999 dashboard；RG2 夹爪走 URCap 的 `RG2(宽度, 力度)`；带单帧关节增量限幅与目标看门狗 | `python -m mm_arm.selftest`（20 条断言，无需控制柜）；节点 `ros2 run mm_arm arm_node --ros-args -p backend:=loopback` 空跑，真机换 `-p backend:=socket -p ur_host:=<控制器IP>`。**ROS 侧尚未在虚拟机上构建验证**（协议层已验） |
 | `scripts/bench_chassis.py` | 架空/落地量死区、真实轮径（含打滑）、有效轮距、左右一致性、原地转效率 | `python scripts/bench_chassis.py --backend sim` 先自检；真车后端接上后换 `--backend real` |
 | `docs/real_machine_calibration.md` | 每个安装量要测到多准、为什么、按什么顺序 | 标定时照表执行（轮径 0.5%、相机位置 2 mm / 姿态 0.1°、雷达位置 5 cm） |
 | `mm_perception/lidar_summary` | 真车思岚 A2 的 2D 扫描（或三维点云）→ 任务层要的 8 个避障派生量 | `input:=scan`（真车）/`cloud`（仿真）；`mode:=publish` 发 `/carN/obstacle_summary`，仿真里用 `lidar_summary:=true` 与桥逐帧对照 |

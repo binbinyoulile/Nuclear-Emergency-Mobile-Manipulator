@@ -45,7 +45,7 @@ mobile_manipulator/
 ├─ arm_ik_scene.xml         # 固定基座 IK 场景
 ├─ models/                  # 自建整车装配 + UR10 + RG2 模型 + 监测棒网格（Menagerie 的 assets 由脚本下载）
 ├─ scripts/                 # fetch_models.py / run_matrix.py / compare_metrics.py / check_ports.py 等
-├─ ros2_ws/src/             # ROS 2 六包：mm_msgs / mm_sim / mm_mission / mm_perception / mm_base / mm_bringup（Humble 构建通过）
+├─ ros2_ws/src/             # ROS 2 七包：mm_msgs / mm_sim / mm_mission / mm_perception / mm_arm / mm_base / mm_bringup（Humble 构建通过）
 ├─ docs/screenshots/        # README 配图
 └─ reports/                 # regression.csv + baselines/（入库）、logs/（本地忽略）
 ```
@@ -165,6 +165,7 @@ DualCarMission.metrics（逐阶段 dict）
 
 | 时间 | 内容 |
 |---|---|
+| 2026-12-03 | 新增 `mm_arm`（真机机械臂驱动，第七个 ROS 包）：照 `mm_base` 的分层写——`protocol` 纯 Python（URScript 生成 + 30003 状态解析 + 参数/增量限幅）、`backend`（真 socket 与回环）、`base_node`、`selftest`。**协议与偏移来自师兄留下的真机代码** `legacy_qinpengcheng`（C# 上位机 2026-06 在 UR10+RG2 上跑通）：状态包偏移 4/12/252/300/444/684 逐项核对，夹爪 `RG2(宽度, 力度, 0, True, False, False)` 来自 `RG2Test.script`。相对原版的改进：①运动从 `movej` 点动改成 `servoj` 流（匹配任务层 20 ms 的 `tick()`）；②加单帧关节增量限幅（0.01 rad/帧，一帧甩太多说明时间基准错了）；③目标超时 0.3 s 停发，交给 UR 自己的 watchdog；④参数越界抛异常而不是截断。验证：`python -m mm_arm.selftest` **20/20 PASS**（Windows，无需控制柜）；**ROS 侧 `colcon build` 与节点启动尚未验证**——虚拟机当时不可达，下次开机后补。`check_docs` 的包数断言同步从六包改七包 |
 | 2026-11-30 | 代码与文档收尾：①删掉 `selfcheck_camera.py` 里失去调用的 `depth_colormap()` 与遗留的 `selfcheck_camera_zoom.png`，删掉 `bench_real.py` 未使用的 `import math`；②全仓库 AST 扫描（模块级 def/class/大写常量 + import 使用计数）确认零引用只剩 `MAX_TORQUE_RAW` 与 `check_ports.py` 里那处有意为之的 `import mujoco`，两者都按"删除边界"保留；③修三处过时文档——README 仍写"平板/导轨材质待确认"（11-23 已确认 6061 铝）、README 与 `ros2_ws/README.md` 的"当前基线"仍指向臂座在车体中心那一版（实际应为 `*_relocated.csv`）。验证：`check_docs` 3/3、`check_ports` 4/4、`selfcheck_camera` 视觉 1.76 mm |
 | 2026-11-24 | 深度相机可见实体**试作后回退**：一度给 `d435i` 加过 box + 双镜头外壳（`class="visual"`、`mass="0"`、不碰 camera 位姿），seed 7 与旧基线逐位一致；但相机光心距腕 0.233 m、中间没有支架，viewer 里看着"飘在空中"，而安装量本身是待手眼标定的估算值（放精确网格反而显得比事实更确定），按用户意见**回退删除**（原话「无伤大雅，看不见没关系，可以去掉」）。官方网格出处记在 XML 注释里：`realsense2_description/meshes/d435.dae`（Apache-2.0），将来要装真模型必须同时补支架几何。**保留** `scripts/selfcheck_camera.py`：观测位几何（相机在腕末、离地 1.079 m、下俯 28.4°、到目标 2.169 m、偏轴 6.7°/半视场 21.3°、该距离视场 2.26×1.69 m、杆约占 45 像素）；反证 A 篡改真值 +150 mm 而检测结果变化 **0.000 mm**（证明不读真值）、反证 B 物体真移 80 mm 检测跟随 **79.96 mm**（证明定位来自渲染像素）；偏航扫描 −20°~+20° 全部可分割，其中 −20° 误差退化到 85 mm |
 | 2026-11-21 | 轨道 B 回归脚本化：`scripts/run_ros_matrix.py` 取代手敲 shell（每种子独占 `ROS_DOMAIN_ID`、N 路并行、超时先 SIGINT 再 SIGKILL，避免孤儿桥继续发 `/clock`，指标写成与轨道 A 同构的 CSV 直接喂 `compare_metrics.py`）。21 种子并行 4 路实测 **21/21**、墙钟 30.6 min；解析逻辑用冻结的 21 份日志对基线复核，21/21 逐项一致 |

@@ -105,6 +105,50 @@ sudo ip link set can0 down
 
 脚本结束时已经自动发过零速与失能；但**断电前确认四个轮子都静止**。
 
+## 7. 机械臂第一次上电（和底盘分开做）
+
+底盘跑通之后再动臂。**第一次一定单独做，车里不放东西，人手不离急停。**
+
+1. 确认控制柜 IP（示教器：设置 → 网络），与跑虚拟机的电脑同网段，能 `ping` 通。
+
+2. 先跑不接臂的自检（协议层，20 条断言）：
+
+```bash
+ros2 run mm_arm selftest
+```
+
+3. 连上臂但**不发运动**，只看状态：
+
+```bash
+ros2 run mm_arm arm_node --ros-args -p backend:=socket -p ur_host:=<控制器IP>
+```
+
+启动日志会打印 `robotmode` 与 `safetymode`。看到 `robotmode = RUNNING`、
+`safetymode = NORMAL` 才能往下走；`POWER_OFF` 说明控制柜还没上电（示教器上 power on + brake release）。
+
+4. 给一个小目标，确认方向和速度：
+
+```bash
+ros2 topic pub --once /car1/arm/joint_command std_msgs/Float64MultiArray \
+  "{data: [0.02, 0.0, 0.0, 0.0, 0.0, 0.0]}"
+```
+
+第一个关节应该肉眼可见地慢慢转约 1°。**转反了**说明关节方向约定和 UR 相反，
+停下来改 `mm_arm/protocol.py` 的符号约定，不要靠在调用侧加负号硬凑。
+
+5. 夹爪（前提：示教器装了 OnRobot RG2 URCap）：
+
+```bash
+ros2 topic pub --once /car1/arm/gripper_command std_msgs/Float64MultiArray \
+  "{data: [40.0, 20.0]}"
+```
+
+应该张到 40 mm、20 N 力。发之前先确认示教器里 `RG2()` 这个函数存在——
+URCap 没装的话 `RG2(...)` 会报 unknown function。
+
+**这一节的红线**：第一次发 `servoj` 必须有人手按急停；车里不放任何东西；
+不要跳过第 3 步的状态确认直接发运动。
+
 ## 红线（任何一条都不要试）
 
 - 没架空就给速度（哪怕 0.1 m/s）；
