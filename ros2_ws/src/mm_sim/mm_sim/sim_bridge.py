@@ -156,6 +156,16 @@ class SimBridge(Node):
 
         self._model = self._base.MODEL
         self._data = self._base.DATA
+        # 手指实测半开度的 qpos 地址：GripperState.position 必须回填报实测值，不能回显
+        # ctrl。回显会让 moving 恒为 False、也会掩盖真机夹爪"发了指令但没动"的问题。
+        jaw_id = int(
+            self._mujoco.mj_name2id(
+                self._model, self._mujoco.mjtObj.mjOBJ_JOINT, "rg2_jaw_pos_joint"
+            )
+        )
+        if jaw_id < 0:
+            raise RuntimeError("模型里找不到 rg2_jaw_pos_joint")
+        self._jaw_qadr = int(self._model.jnt_qposadr[jaw_id])
         # 夹爪指令初值取“全开”。RG2 的 ctrl 就是半开度（米），0 会被 MuJoCo 钳到行程
         # 下限 0.0005 = 全闭；两指只隔 1 mm 时下降，指垫会坐在杆顶上，pinch 卡在 19.8 mm
         # 下不来，夹爪照样给出 38~40 N 的"夹住"读数而杆一动不动（轨道 B 曾整段失败）。
@@ -523,13 +533,15 @@ class SimBridge(Node):
     def _publish_gripper(self, stamp: Time) -> None:
         msg = GripperState()
         msg.header.stamp = stamp
-        msg.position = float(
-            self._data.ctrl[self._base.FINGER_ACT]
-        )
+        # 实测半开度（qpos），不是 ctrl：与真机 GripperState 的语义一致（半开度、米）。
+        # 回显 ctrl 会让 position 在一帧内跳到目标、moving 恒为 False，把"夹爪没动"藏起来。
+        msg.position = float(self._data.qpos[self._jaw_qadr])
+        # 仿真力≠RG2 的电流折算力：这里只保证量级与变化方向对，真机判据另用 URCap 回传。
         msg.effort = float(abs(self._data.actuator_force[self._base.FINGER_ACT]))
-        # 阈值按 RG2 的半开度单位（米）取 1 mm：原来写死的 1.0 是 2F-85 的 0~255 口径，
-        # 换成 RG2 后 pos∈[0.0005, 0.055]，差值永远小于 1，"moving" 就永远报 False。
-        msg.moving = bool(abs(msg.position - self._grip_cmd) > 1e-3)
+        # 1 mm 死区：RG2 半开度范围 0.0005~0.055 m，手指到位的静差在 0.1 mm 量级。
+        msg.moving = bool(
+            abs(msg.position - self._data.ctrl[self._base.FINGER_ACT]) > 1e-3
+        )
         self._gripper_pub.publish(msg)
 
     def _publish_truth(self, stamp: Time) -> None:

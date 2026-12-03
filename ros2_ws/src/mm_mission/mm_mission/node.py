@@ -90,6 +90,10 @@ class MissionNode(Node):
         self.declare_parameter("mode", "mission")
         #: sim = 等 /clock（仿真桥提供）；wall = 按墙钟定节拍（真机没有仿真桥）。
         self.declare_parameter("clock_source", "sim")
+        #: 真机没有 /sim/object_pose 与 /sim/target_truth：置 false 可以不等对象位姿就启动，
+        #: 视觉误差验收记 null 而不是判失败。仿真**必须**保持 true（默认），否则两轨行为
+        #: 会变——这两条仿真专用话题的存在本身就是仿真契约的一部分。
+        self.declare_parameter("require_object_pose", True)
 
         self._cond = threading.Condition()
         self._clock_seq = 0
@@ -113,6 +117,9 @@ class MissionNode(Node):
         # 任务指标（mission_core 的 metrics 字典，逐阶段原地填充）
         self._core_metrics: dict = {}
 
+        self._require_object_pose = bool(
+            self.get_parameter("require_object_pose").value
+        )
         self._clock_source = str(self.get_parameter("clock_source").value).strip().lower()
         if self._clock_source not in ("sim", "wall"):
             raise ValueError(
@@ -339,12 +346,13 @@ class MissionNode(Node):
                 and all(item is not None for item in self._odom)
                 and self._arm_joint is not None
                 and self._gripper is not None
-                and self._object is not None,
+                and (self._object is not None or not self._require_object_pose),
                 timeout=limit,
             )
         if not ready:
             raise TimeoutError(
-                "状态话题未就绪：检查 mm_sim_bridge 是否已启动并发布 /clock、/sim/object_pose"
+                "状态话题未就绪：检查 mm_sim_bridge 是否已启动并发布 /clock、/sim/object_pose；"
+                "真机请传 require_object_pose:=false"
             )
 
     # ------------------------------------------------------------------
@@ -561,8 +569,10 @@ class MissionNode(Node):
         """用仓库根的 mission_core 跑七阶段状态机。"""
         import mission_core
 
+        # 真机没有 /sim/target_truth：truth 为 None 时视觉误差记 null（不判失败）。
+        # 仿真照旧要求这篇话题（require_object_pose=true 时 wait_ready 已经拦住）。
         truth = self.target_truth()
-        if truth is None:
+        if truth is None and self._require_object_pose:
             raise RuntimeError("未收到 /sim/target_truth，无法做视觉误差验收")
         mission = mission_core.DualCarMission(self.io, truth)
         # 与 mission 共享同一个 dict：即使中途抛异常，也能把已完成阶段的指标带出来

@@ -26,6 +26,35 @@ echo "qq ALL=(ALL) NOPASSWD: /usr/bin/python3, /usr/sbin/ip, /usr/bin/apt-get, /
 看到 `PREP_OK` 就说明：免密 sudo 配好了、`candump`/`cansend` 装好了、`ip` 能用。
 **这一步做完之后，跑自检、看反馈帧都可以远程代做，不用你每次输密码。**
 
+### 0.1 现在就能验的 TF 链与逆解（无控制柜）
+
+这是 2026-12-03 补上的那条"缺了一整层"的链，**先在虚拟机上验一遍**，比到现场再查快得多：
+
+```bash
+source ~/mm_repo/install/setup.bash
+# 臂走回环，底盘与相机都不起（没有 CAN、没有 D435i）
+ros2 launch mm_bringup real_mission.launch.py \
+  backend:=loopback base_enabled:=false mission:=false camera:=false
+
+# 另开一个终端（底盘节点没起，先临时补一条 map→车体，真机上不要加这条）
+ros2 run tf2_ros static_transform_publisher --frame-id map --child-frame-id car1/base_link
+
+ros2 run tf2_ros tf2_echo map car1/pinch
+# 应持续输出 Translation/Rotation，帧名都带 car1/ 前缀
+
+ros2 service call /car1/arm/solve_ik mm_msgs/srv/SolveIK \
+  "{target: {x: 0.0, y: 0.0, z: 1.0}, orientation: {w: 0.0, x: 1.0, y: 0.0, z: 0.0}}"
+# 期望 joint_positions 有 6 个值、position_error 远小于 0.001（实测 8.4e-05）
+```
+
+两条都不对时先看 `ros2 topic echo /tf` 有没有 `car1/` 开头的帧：没有说明
+`robot_state_publisher` 没起来或 `/joint_states` 没接上（launch 里 remap 到
+`/car1/arm/joint_states`）。
+
+**真机上还要多做一步**：用示教器把 `pinch` 的实际世界坐标读出来，和
+`tf2_echo map car1/pinch` 比——差 >1 cm 说明臂座偏移或镜像方向不对，见
+`docs/real_machine_gap.md` 二.1。
+
 ## 1. 到场前，先确认四件事
 
 | 项 | 怎么确认 | 不对会怎样 |

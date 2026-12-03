@@ -1,0 +1,110 @@
+<?xml version="1.0"?>
+<!--
+  UR10 + RG2 的“只有 TF”的 URDF：不带网格、不带惯量，只描述关节链。
+
+  为什么单独写这一份，而不是转 MuJoCo 的网格：
+  1. robot_state_publisher 只需要 link/joint/origin，不需要可视模型；
+  2. 网格是 .gitignore 排除的二进制（要靠 fetch_models.py 下载），URDF 引用它们会让
+     一个新克隆的仓库连 TF 都发布不出来；
+  3. 这份文件与 mm_arm/kinematics.py 的 _LINKS 必须逐点一致，由
+     scripts/check_tf_model.py 断言（位置 0.1 mm / 姿态 0.01°）。
+
+  坐标系约定（这是最容易错的地方）：
+  - 根 ``arm_base_link`` = **底盘臂座系**（车体坐标系里绕 z 转 180° 后的安装面，
+    x 朝车尾、y 朝车右、z 朝上）。它不是 IK 模型的基座系。
+  - MuJoCo 的 arm_ik_scene.xml 里 base 体相对底盘又转了 180°（建模时把 +Y 朝前翻成
+    +X 朝前），所以 ``ik_base_link``（fixed，rpy z=180°）才是 kinematics.forward 的
+    固定基座系。mission_core.FIXED_BASE_ROT 换算的就是这两个系。
+  - ``pinch`` 是两指之间的抓取点，不是法兰：wrist_3 → mount(0,0.1,0, Rx-90°)
+    → rg2_face(Rz+90°) → 沿 +z 0.19 m。
+
+  改这里的任何数值，必须同时改 models/universal_robots_ur10e/ur10_rg2.xml 并跑
+  scripts/check_tf_model.py；只改一边会让 TF 与逆解各说各话。
+-->
+<robot name="ur10_rg2_tf">
+
+  <link name="arm_base_link"/>
+  <link name="ik_base_link"/>
+  <joint name="arm_base_to_ik_joint" type="fixed">
+    <parent link="arm_base_link"/>
+    <child link="ik_base_link"/>
+    <origin xyz="0 0 0" rpy="0 0 3.141592653589793"/>
+  </joint>
+
+  <link name="shoulder_link"/>
+  <joint name="shoulder_pan_joint" type="revolute">
+    <parent link="ik_base_link"/>
+    <child link="shoulder_link"/>
+    <origin xyz="0 0 0.181" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-6.28319" upper="6.28319" effort="330" velocity="2.16"/>
+  </joint>
+
+  <link name="upper_arm_link"/>
+  <joint name="shoulder_lift_joint" type="revolute">
+    <parent link="shoulder_link"/>
+    <child link="upper_arm_link"/>
+    <origin xyz="0 0.176 0" rpy="0 1.5707963267948966 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-6.28319" upper="6.28319" effort="330" velocity="2.16"/>
+  </joint>
+
+  <link name="forearm_link"/>
+  <joint name="elbow_joint" type="revolute">
+    <parent link="upper_arm_link"/>
+    <child link="forearm_link"/>
+    <origin xyz="0 -0.137 0.613" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-3.1415" upper="3.1415" effort="150" velocity="3.15"/>
+  </joint>
+
+  <link name="wrist_1_link"/>
+  <joint name="wrist_1_joint" type="revolute">
+    <parent link="forearm_link"/>
+    <child link="wrist_1_link"/>
+    <origin xyz="0 0 0.571" rpy="0 1.5707963267948966 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-6.28319" upper="6.28319" effort="56" velocity="3.2"/>
+  </joint>
+
+  <link name="wrist_2_link"/>
+  <joint name="wrist_2_joint" type="revolute">
+    <parent link="wrist_1_link"/>
+    <child link="wrist_2_link"/>
+    <origin xyz="0 0.135 0" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-6.28319" upper="6.28319" effort="56" velocity="3.2"/>
+  </joint>
+
+  <link name="wrist_3_link"/>
+  <joint name="wrist_3_joint" type="revolute">
+    <parent link="wrist_2_link"/>
+    <child link="wrist_3_link"/>
+    <origin xyz="0 0 0.12" rpy="0 0 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-6.28319" upper="6.28319" effort="56" velocity="3.2"/>
+  </joint>
+
+  <!-- RG2 工具链：wrist_3 → mount → 指尖面 → 抓取点 pinch。 -->
+  <link name="rg2_mount_link"/>
+  <joint name="rg2_mount_joint" type="fixed">
+    <parent link="wrist_3_link"/>
+    <child link="rg2_mount_link"/>
+    <origin xyz="0 0.1 0" rpy="-1.5707963267948966 0 0"/>
+  </joint>
+
+  <link name="rg2_face_link"/>
+  <joint name="rg2_face_joint" type="fixed">
+    <parent link="rg2_mount_link"/>
+    <child link="rg2_face_link"/>
+    <origin xyz="0 0 0" rpy="0 0 1.5707963267948966"/>
+  </joint>
+
+  <link name="pinch"/>
+  <joint name="pinch_joint" type="fixed">
+    <parent link="rg2_face_link"/>
+    <child link="pinch"/>
+    <origin xyz="0 0 0.19" rpy="0 0 3.141592653589793"/>
+  </joint>
+
+</robot>

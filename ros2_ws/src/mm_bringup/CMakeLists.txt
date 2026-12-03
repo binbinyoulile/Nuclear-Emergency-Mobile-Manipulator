@@ -3,7 +3,7 @@ project(mm_bringup)
 
 find_package(ament_cmake REQUIRED)
 
-install(DIRECTORY launch
+install(DIRECTORY launch urdf
   DESTINATION share/${PROJECT_NAME}
 )
 

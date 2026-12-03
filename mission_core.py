@@ -1548,7 +1548,7 @@ class DualCarMission:
     def __init__(
         self,
         io: RobotIO,
-        target_truth: np.ndarray,
+        target_truth: np.ndarray | None,
         snapshot: SnapshotHook | None = None,
     ) -> None:
         """保存任务所需的硬件端口与目标真值。
@@ -1557,6 +1557,8 @@ class DualCarMission:
     io: 任务层唯一允许使用的硬件端口集合（时钟/底盘/机械臂/夹爪/感知）。
         `io.chassis` 必须恰好两辆车，下标 0 = CAR1。
     target_truth: 仅用于视觉结果误差验证的物体真值，shape=(3,)，单位 m。
+        真机上没有真值（那是仿真才有的）——传 None 时视觉误差记 null，
+        不影响任务执行本身；仿真必须传值，否则丢掉唯一的结果验收。
     snapshot: 可选截图回调；None 表示不截图（真机/ROS 头端通常没有离屏渲染）。
 重要性等级：A"""
         self.io = io
@@ -1676,11 +1678,18 @@ class DualCarMission:
         # 而观测位（2.1 m）21 个种子实测视觉误差 1.0~1.7 mm，抓取 xy 容差是厘米级，够用；
         # 少一次停车 + 摆正 + 拍照，单次仿真还能省几秒。
         target = coarse.copy()
-        vision_error = float(np.linalg.norm(target - self.target_truth))
+        # 真机没有物体真值：vision_error_mm 记 None，不参与任何判据。
+        vision_error = (
+            None
+            if self.target_truth is None
+            else float(np.linalg.norm(target - self.target_truth))
+        )
         self.metrics.update(
-            vision_error_mm=vision_error * 1000.0,
+            vision_error_mm=None if vision_error is None else vision_error * 1000.0,
             vision_target=target.tolist(),
-            truth_target=self.target_truth.tolist(),
+            truth_target=(
+                None if self.target_truth is None else self.target_truth.tolist()
+            ),
         )
         print("[模块解耦] 视觉完成；界面与感知已通过 PerceptionInterface 隔离。")
 
@@ -2005,11 +2014,16 @@ class DualCarMission:
             raise RuntimeError("one or both cars did not return behind the red line")
         if contacts:
             raise RuntimeError("physical contact detected between CAR1 and CAR2")
+        vision_text = (
+            "n/a（真机无真值）"
+            if self.metrics.get("vision_error_mm") is None
+            else f"{self.metrics['vision_error_mm']:.2f} mm"
+        )
         print(
             f"\n[阶段 7] 两车均已安全退回红线外侧，任务结束。\n"
             f"           CAR1=({car1_final[0]:.3f}, {car1_final[1]:.3f}), "
             f"CAR2=({car2_final[0]:.3f}, {car2_final[1]:.3f})\n"
-            f"           视觉误差={self.metrics['vision_error_mm']:.2f} mm, "
+            f"           视觉误差={vision_text}, "
             f"桶内余量={final_margin * 1000:.0f} mm（质心偏移 {final_xy_error:.4f} m）, "
             f"车车接触={contacts}\n"
             f"           回起点误差: CAR1={car1_home_error:.3f} m, "

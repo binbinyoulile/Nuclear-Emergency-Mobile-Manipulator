@@ -20,8 +20,8 @@ mm_sim_bridge ──(状态话题 + /clock + /tf)──▶ mm_mission ──(调
 | `mm_sim` | ament_python | `sim_bridge`：独占 MuJoCo，物理 / 传感器 / `/clock` / 帧同步 |
 | `mm_mission` | ament_python | `mission_node`：任务线程 + 硬件端口适配器；`mode:=mission` 跑仓库根的 `mission_core`，`mode:=smoke` 跑冒烟 |
 | `mm_perception` | ament_python | `target_localizer`：深度图 + TF → **粗端中心**世界坐标；`lidar_summary`：点云 → 雷达摘要（真车避障链，见下） |
-| `mm_base` | ament_python | **底盘 CAN 驱动**：SocketCAN + 厂家 `0x101–0x104`/`0x601–0x604` 协议、125 Hz 速度环、四轮差速里程计；`backend:=loopback` 可在无硬件时自检，见 [`../docs/can_driver.md`](../docs/can_driver.md) |
-| `mm_bringup` | ament_cmake | launch 文件 |
+| `mm_base` | ament_python | **底盘 CAN 驱动**：SocketCAN + 厂家 `0x101–0x104`/`0x601–0x604` 协议、125 Hz 速度环、四轮差速里程计；发布 `/{car}/odom`、`/{car}/joint_states` 与 `map→{car}/base_link` 的 TF；`backend:=loopback` 可在无硬件时自检，见 [`../docs/can_driver.md`](../docs/can_driver.md) |
+| `mm_bringup` | ament_cmake | launch 文件；`urdf/ur10_rg2_tf.urdf` 是 TF 用的关节链（与 `mm_arm.kinematics` 同源） |
 
 依赖方向：`mm_sim` 与 `mm_mission` **互不 import**，只共享 `mm_msgs` 的消息契约。
 `mm_mission` 不依赖 MuJoCo，也不依赖机械臂模型；它依赖仓库根的 `mission_core.py` /
@@ -146,6 +146,12 @@ ros2 launch mm_bringup sim_mission.launch.py seed:=0 lidar_summary:=true
   `scripts/check_ports.py` 的第 3 项就是钉这个往返，第 4 项钉"工具姿态真的送到逆解服务"。
   **两项都做过 FAIL→OK 的反向验证**（第 3 项去掉 `.T`、第 4 项把姿态换成默认值），
   不是写完就摆在那里的死代码。
+- **真机侧是分层 TF**（2026-12-03 补）：`map → carN/base_link`（底盘里程计）→
+  `car1/base_link → car1/arm_base_link`（静态，实车布置 + `Rz(180°)`）→
+  `robot_state_publisher`（`frame_prefix:=car1/`，URDF 里再一个 `Rz(180°)` 接到 IK
+  固定基座系）→ `pinch`；相机另有一条 `car1/wrist_3_link → car1/camera_link`（手眼估算值）。
+  URDF 与 `mm_arm.kinematics` 由 `scripts/check_tf_model.py` 对拍：位置 0.0000 mm /
+  姿态 0.0000°。仿真的 5 个帧仍然全挂在 `map` 下（值就是 MuJoCo 世界量），两套不冲突。
 - **工具姿态必须随请求走**：`SolveIK.srv` 的 `orientation` 是固定基座系四元数，由
   `RosArm.start_world`/`solve_ik` 原样透传。抓取要求工具绕自身 Z 轴转到两指横跨杆身
   （RG2 的开合轴在站点 `+x`，用 `0°/180°`；2F-85 在 `+y`，用 `±90°`）。角度用错时夹爪
@@ -166,6 +172,11 @@ ros2 launch mm_bringup sim_mission.launch.py seed:=0 lidar_summary:=true
   早期在 `e09370d` 上的 B 轨结果（21/21、墙钟 23.5 min、
   口内余量 19~61 mm）属 2F-85 时代，只作历史参考、不与新数据混比。
   首次运行暴露的 TF 父帧、`start_fixed` 坐标系、工具姿态丢失三处错误已修。
+- **2026-12-03 第三轮（TF / 对象位姿解耦）**：A 轨 21/21 且与
+  `reports/baselines/ur10_rg2_trackA_1203.csv` `--tol 1e-9` **逐位一致**
+  （`reports/round2_a.csv`）；B 轨 21/21（`reports/round2_b.csv`，视觉 `0.66~3.76 mm`、
+  投放 xy `1.5~7.2 mm`、接触 0）。两轨跑的都是"改了 TF 与真机 launch 之后"的代码，
+  证明这轮改动没有动仿真行为。
 
 `mode:=smoke` 保留为链路冒烟，判据（离线用单进程后端跑过 seed 2/4/6/7/14，Ubuntu 端
 seed 6 实测一次）：
@@ -195,6 +206,7 @@ seed 6 实测一次）：
 | | `mode` | `mission` | `mission` = 七阶段正式任务；`smoke` = 阶段 1 端到端冒烟 |
 | | `frame_timeout` | `15.0` | 等 `/clock` 的墙钟超时 |
 | | `ready_timeout` | `60.0` | 等首帧状态的超时（场景导入在慢机器上要 30 s 级） |
+| | `require_object_pose` | `true` | 是否要求 `/sim/object_pose` 等仿真专用话题；真机 launch 传 `false`，视觉误差记 null |
 | | `seed` | `-1` | 只用于指标，场景随机化在仿真侧 |
 | `mm_target_localizer` | `roi_x_min` / `roi_x_max` | `-0.30` / `0.30` | 搜索窗 X 范围（map 系），默认对齐绿框内缩 5 cm |
 | | `roi_y_min` / `roi_y_max` | `20.74` / `21.26` | 搜索窗 Y 范围，默认对齐绿框内缩 4 cm |

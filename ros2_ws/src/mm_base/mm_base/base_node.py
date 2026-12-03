@@ -18,6 +18,7 @@
   ``enable_twist`` 默认关——两个入口同时开会互相打架，默认只认任务层那条；
 - 发布：``/{car}/odom``（``nav_msgs/Odometry``，frame ``map``）
 - 发布：``/{car}/joint_states``（``sensor_msgs/JointState``，4 个轮关节）
+- 广播：``map → {car}/base_link`` 的 TF（与 odom 同位姿；``SolveIK`` 与感知换算都查它）
 
 **帧名必须是 ``map`` 而不是 ``odom``**：任务层把它当世界系用，仿真侧也是 ``map``。
 发 ``odom`` 会让两轨的位姿语义不一致（首跑时车看起来"莫名其妙往一个方向偏"）。
@@ -38,7 +39,8 @@
 --------
 - 不做加减速规划：指令阶跃会直接变成轮速阶跃，真机首跑必须小步给；
 - 只用驱动器内部速度环，没有厂家的转矩模式 + 125 Hz 上位 PI；
-- 只有里程计，没有发布 odom→base_link 的 TF（导航层需要时自行加）。
+- 只有里程计位姿与 ``map→{car}/base_link`` 的 TF；不发布中间层 ``odom→base_link``
+  （本工程只要世界系位姿，双臂座静态变换由 launch 补）。
 
 重要性等级：A。
 """
@@ -50,11 +52,12 @@ import sys
 import time
 
 import rclpy
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import TransformStamped, Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
+from tf2_ros import TransformBroadcaster
 
 from mm_base.backend import CanBackend, CanError, LoopbackBackend, SocketCanBackend
 from mm_base.kinematics import (
@@ -206,6 +209,9 @@ class BaseCanNode(Node):
         self._odom_pub = self.create_publisher(
             Odometry, f"/{self._car}/odom", _qos_latest(10)
         )
+        #: map → {car}/base_link：任务层 SolveIK 与感知换算都要查这条链。只发里程计
+        #: 不发 TF 时，solve_ik 会一直报“TF 查询失败”，而 /odom 看起来是正常的。
+        self._tf_broadcaster = TransformBroadcaster(self)
         self._joint_pub = self.create_publisher(
             JointState, f"/{self._car}/joint_states", _qos_latest(10)
         )
@@ -485,7 +491,7 @@ class BaseCanNode(Node):
             odom.header.stamp = stamp
             # 帧名必须是 map：任务层把它当世界系用，仿真侧也是 map。
             odom.header.frame_id = "map"
-            odom.child_frame_id = "base_link"
+            odom.child_frame_id = f"{self._car}/base_link"
             odom.pose.pose.position.x = x
             odom.pose.pose.position.y = y
             odom.pose.pose.position.z = 0.0
@@ -507,6 +513,17 @@ class BaseCanNode(Node):
             odom.twist.twist.linear.x = linear
             odom.twist.twist.angular.z = angular
             self._odom_pub.publish(odom)
+
+            pose_tf = TransformStamped()
+            pose_tf.header.stamp = stamp
+            pose_tf.header.frame_id = "map"
+            pose_tf.child_frame_id = f"{self._car}/base_link"
+            pose_tf.transform.translation.x = x
+            pose_tf.transform.translation.y = y
+            pose_tf.transform.translation.z = 0.0
+            pose_tf.transform.rotation.z = qz
+            pose_tf.transform.rotation.w = qw
+            self._tf_broadcaster.sendTransform(pose_tf)
 
         joints = JointState()
         joints.header.stamp = stamp
