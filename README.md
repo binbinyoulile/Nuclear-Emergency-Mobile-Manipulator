@@ -21,7 +21,9 @@
 
 ## 效果展示
 
-▶ [完整演示视频（59 秒，1280×720）](docs/videos/dual_car_demo.mp4) · 下方为 4 倍速动图
+https://github.com/user-attachments/assets/63384e60-fa67-4b7f-9ca3-a70011905af1
+
+完整演示视频（59 秒，1280×720）· 下方为 4 倍速动图
 
 ![双车协同仿真演示](docs/videos/dual_car_demo.gif)
 
