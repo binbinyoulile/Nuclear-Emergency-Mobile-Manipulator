@@ -21,6 +21,10 @@
 
 ## 效果展示
 
+▶ [完整演示视频（59 秒，1280×720）](docs/videos/dual_car_demo.mp4) · 下方为 4 倍速动图
+
+![双车协同仿真演示](docs/videos/dual_car_demo.gif)
+
 | 长距离场景总览 | 一号车雷达避障 |
 | --- | --- |
 | ![长距离场景总览](docs/screenshots/dual_overview.png) | ![一号车雷达避障](docs/screenshots/dual_car1_avoid.png) |
